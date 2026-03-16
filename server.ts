@@ -84,6 +84,12 @@ app.get("/api/player/:uid/stats", async (req, res) => {
 });
 
 const PORT = process.env.PORT || 4000;
+const SERVER_START_TIME = Date.now();
+// Server capacity config for e2-micro (2 vCPUs, 1 GB Memory)
+const MAX_CONNECTIONS = parseInt(process.env.MAX_CONNECTIONS || "500");
+const CAPACITY_WARNING_THRESHOLD = 0.8; // 80% = warn
+const CAPACITY_BLOCK_THRESHOLD = 0.95; // 95% = block room creation
+
 // Voice feature tracking (module level)
 const voiceChannels: Record<string, Set<string>> = {};
 const voiceMessageChunks: Record<string, { chunks: Buffer[]; timestamp: number }> = {};
@@ -132,6 +138,76 @@ const server = createServer((req, res) => {
     return;
   }
   
+  // Server stats endpoint for admin dashboard
+  if (req.url === "/api/server/stats" && req.method === "GET") {
+    // Verify API key for security
+    const authHeader = req.headers["x-api-key"];
+    if (authHeader !== process.env.SERVER_API_KEY) {
+      res.writeHead(403, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "Forbidden" }));
+      return;
+    }
+
+    const memUsage = process.memoryUsage();
+    const connectedSockets = io?.engine?.clientsCount || 0;
+    const capacityRatio = connectedSockets / MAX_CONNECTIONS;
+    
+    const roomList = Object.entries(rooms).map(([name, room]) => ({
+      name,
+      status: room.status,
+      playerCount: room.players.length,
+      maxPlayers: room.maxPlayers,
+    }));
+
+    const activeGames = roomList.filter(r => r.status === "in-game").length;
+    const waitingRooms = roomList.filter(r => r.status === "waiting").length;
+    const totalPlayersInRooms = roomList.reduce((sum, r) => sum + r.playerCount, 0);
+
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({
+      machine: {
+        type: "e2-micro",
+        vCPUs: 2,
+        memoryGB: 1,
+        cpuPlatform: "Intel Broadwell",
+        architecture: "x86/64",
+      },
+      capacity: {
+        maxConnections: MAX_CONNECTIONS,
+        currentConnections: connectedSockets,
+        capacityRatio: Math.round(capacityRatio * 100) / 100,
+        warningThreshold: CAPACITY_WARNING_THRESHOLD,
+        blockThreshold: CAPACITY_BLOCK_THRESHOLD,
+        status: capacityRatio >= CAPACITY_BLOCK_THRESHOLD ? "critical" : capacityRatio >= CAPACITY_WARNING_THRESHOLD ? "warning" : "healthy",
+        roomCreationAllowed: capacityRatio < CAPACITY_BLOCK_THRESHOLD,
+      },
+      server: {
+        uptime: process.uptime(),
+        startTime: new Date(SERVER_START_TIME).toISOString(),
+        environment: NODE_ENV,
+        nodeVersion: process.version,
+        pid: process.pid,
+      },
+      memory: {
+        rss: Math.round(memUsage.rss / 1024 / 1024),
+        heapTotal: Math.round(memUsage.heapTotal / 1024 / 1024),
+        heapUsed: Math.round(memUsage.heapUsed / 1024 / 1024),
+        external: Math.round(memUsage.external / 1024 / 1024),
+        maxRSS: 1024, // 1GB machine
+      },
+      rooms: {
+        total: roomList.length,
+        activeGames,
+        waitingRooms,
+        totalPlayersInRooms,
+        list: roomList,
+      },
+      onlineUsers: onlineUsers.size,
+      timestamp: new Date().toISOString(),
+    }));
+    return;
+  }
+
   // Root endpoint
   if (req.url === "/" && req.method === "GET") {
     res.writeHead(200, { "Content-Type": "application/json" });
@@ -639,6 +715,22 @@ const returnAssetsToBank = (roomName: string, player: Player) => {
 
 
 io.on("connection", (socket) => {
+  // Check capacity on every new connection
+  const currentConns = io.engine.clientsCount || 0;
+  const capRatio = currentConns / MAX_CONNECTIONS;
+  if (capRatio >= CAPACITY_WARNING_THRESHOLD) {
+    // Broadcast capacity warning to ALL connected clients
+    io.emit("server-capacity-warning", {
+      message: capRatio >= CAPACITY_BLOCK_THRESHOLD
+        ? "⚠️ ဆာဗာပြည့်နေပါသည်။ Room အသစ်ဖန်တီး၍ မရနိုင်ပါ။"
+        : "⚠️ ဆာဗာ၏ ခံနိုင်ရည်အား " + Math.round(capRatio * 100) + "% ရောက်နေပါပြီ။",
+      currentConnections: currentConns,
+      maxConnections: MAX_CONNECTIONS,
+      capacityPercent: Math.round(capRatio * 100),
+      roomCreationAllowed: capRatio < CAPACITY_BLOCK_THRESHOLD,
+    });
+  }
+
   // Send all rooms on new connection
   emitRoomsToSocket(socket);
 
@@ -649,6 +741,18 @@ io.on("connection", (socket) => {
 
   // Create a new room
   socket.on("create-room", async ({ roomName, maxPlayers, user }) => {
+    // Check server capacity before allowing room creation
+    const currentConns = io.engine.clientsCount || 0;
+    const capacityRatio = currentConns / MAX_CONNECTIONS;
+    if (capacityRatio >= CAPACITY_BLOCK_THRESHOLD) {
+      socket.emit("server-capacity-blocked", {
+        message: "ဆာဗာ၏ ခံနိုင်ရည်အား ပြည့်နေသောကြောင့် Room အသစ်ဖန်တီး၍ မရနိုင်ပါ။ ခဏစောင့်ပြီး ပြန်ကြိုးစားပါ။",
+        currentConnections: currentConns,
+        maxConnections: MAX_CONNECTIONS,
+      });
+      return;
+    }
+
     if (!roomName || rooms[roomName]) {
       socket.emit("error", "Room invalid or already exists");
       return;
