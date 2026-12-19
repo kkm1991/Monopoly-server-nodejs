@@ -59,6 +59,60 @@ export function buildTrustedEquippedItems(
 }
 
 /**
+ * Refreshes room players' cosmetics before a game starts without erasing valid
+ * existing cosmetics when an economy lookup fails. Only the `equippedItems`
+ * slot is merged onto the existing player objects, so identity, money,
+ * properties, connection state, bot state and other fields are untouched.
+ * A player whose equipped state changes while the lookup is in flight keeps the
+ * newer state instead of being overwritten by the older lookup.
+ */
+export async function refreshPlayersCosmeticsBeforeStart<T extends { uid: string; isBot?: boolean; equippedItems?: any }>(
+  players: T[],
+  fetchPlayerEconomy: (uid: string) => Promise<any>,
+): Promise<T[]> {
+  const candidates = players
+    .filter((player) => player && !player.isBot)
+    .map((player) => ({
+      player,
+      previousEquippedItems: player.equippedItems,
+    }));
+
+  const lookups = await Promise.all(
+    candidates.map(async ({ player }) => {
+      try {
+        const economyAndCosmetics = await fetchPlayerEconomy(player.uid);
+        if (!economyAndCosmetics || typeof economyAndCosmetics !== "object") {
+          return null;
+        }
+
+        const hasTrustedCosmeticShape = ["dice_skin", "board_theme", "avatar", "effect"].every(
+          (key) => typeof economyAndCosmetics[key] === "string" && economyAndCosmetics[key].length > 0,
+        );
+        if (!hasTrustedCosmeticShape) return null;
+
+        return {
+          uid: player.uid,
+          equippedItems: buildTrustedEquippedItems(economyAndCosmetics),
+        };
+      } catch (error) {
+        console.error(`Failed to refresh cosmetics before start-game for ${player.uid}:`, error);
+        return null;
+      }
+    }),
+  );
+
+  for (let i = 0; i < candidates.length; i += 1) {
+    const { player, previousEquippedItems } = candidates[i];
+    const lookup = lookups[i];
+    if (!lookup) continue;
+    if (player.equippedItems !== previousEquippedItems) continue;
+    player.equippedItems = lookup.equippedItems;
+  }
+
+  return players;
+}
+
+/**
  * Drops cosmetic slots whose value already equals the trusted state. Older
  * clients send all four slots, and an unchanged legacy slot that is absent from
  * `user_cosmetics` must not block an unrelated slot (for example, equipping an

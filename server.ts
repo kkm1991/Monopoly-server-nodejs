@@ -26,7 +26,7 @@ for (const location of envLocations) {
   }
 }
 
-import { updatePlayerStats, fetchPlayerWins, fetchPlayerEconomy, rewardPlayers } from './src/services/dbService.js';
+import { updatePlayerStats, fetchPlayerWins, fetchPlayerEconomy, fetchPlayerEconomyOrNull, rewardPlayers } from './src/services/dbService.js';
 
 const app = express();
 const NODE_ENV = process.env.NODE_ENV || "development";
@@ -316,7 +316,7 @@ import { AdminPushAuthorizer, sanitizeNotification } from './src/security/adminA
 import { consumeTicket, startTicketCleanup } from './src/security/ticketStore.js';
 import { isAdminUser, getUsernameByUid, areFriends } from './src/security/adminRole.js';
 import { authorizePlayerAction, ownsPlayer, isRoomHost, selectNextHost } from './src/security/socketIdentity.js';
-import { buildTrustedEquippedItems, resolveCosmeticsUpdate } from './src/security/cosmeticsUpdate.js';
+import { buildTrustedEquippedItems, refreshPlayersCosmeticsBeforeStart, resolveCosmeticsUpdate } from './src/security/cosmeticsUpdate.js';
 import { verifyInternalRequest } from './src/security/internalAuth.js';
 import { settleBankruptcy, findNextTurnIndex } from './src/rules/bankruptcyRules.js';
 initSocketService(io);
@@ -1513,6 +1513,14 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
       console.log(`⚠️ Removed ${room.players.length - uniquePlayers.length} duplicate players from room ${roomName} BEFORE coin deduction`);
       room.players = uniquePlayers;
     }
+
+    // Refresh trusted cosmetics before the game starts. Players who changed
+    // equipment in the Shop while already seated should carry that state into
+    // the game. A failed lookup keeps the existing equippedItems untouched.
+    await refreshPlayersCosmeticsBeforeStart(
+      room.players,
+      fetchPlayerEconomyOrNull,
+    );
 
     // Deduct coins from all players if entry fee is set
     if (coinsCost > 0) {

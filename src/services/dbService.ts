@@ -123,7 +123,12 @@ export const deductCoins = async (uid: string, amount: number): Promise<boolean>
   }
 };
 
-export const fetchPlayerEconomy = async (uid: string) => {
+/**
+ * Fetches the economy record and returns `null` on any HTTP/network failure so
+ * callers that must preserve existing valid state can distinguish a failure
+ * from a legitimate all-default record.
+ */
+export const fetchPlayerEconomyOrNull = async (uid: string): Promise<any | null> => {
   const url = `${CLIENT_API_URL}/api/player-economy?uid=${uid}`;
   try {
     console.log(`📡 Fetching economy from: ${url}`);
@@ -134,14 +139,24 @@ export const fetchPlayerEconomy = async (uid: string) => {
     });
     if (!response.ok) {
       console.error(`❌ API error (${response.status}) fetching economy for ${uid}:`, await response.text());
-      return { coins: 0, gems: 0, dice_skin: 'default', board_theme: 'default', avatar: 'default', effect: 'default' };
+      return null;
     }
     const data = await response.json();
+    if (!data || typeof data !== "object") {
+      console.error(`❌ Invalid economy response for ${uid}`);
+      return null;
+    }
     console.log(`✅ Fetched economy for ${uid}: ${data.coins} coins, skin: ${data.dice_skin}`);
     return data;
   } catch (error) {
     console.error(`❌ Network error fetching economy from ${url}:`, error);
+    return null;
   }
+};
+
+export const fetchPlayerEconomy = async (uid: string) => {
+  const data = await fetchPlayerEconomyOrNull(uid);
+  if (data) return data;
   return { coins: 0, gems: 0, dice_skin: 'default', board_theme: 'default', avatar: 'default', effect: 'default' };
 };
 
