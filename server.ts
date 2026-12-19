@@ -511,6 +511,42 @@ const transferHostIfNeeded = (roomName: string, room: any, previousHostUid: stri
 import { calculateRent, checkWinCondition, hasColorMonopoly, nearestCell, nearestUtility, railroads, utilities, findPropertyOwner, endGame, startGameTimer } from './src/services/gameLogic.js';
 import { registerTradeHandlers } from './src/controllers/tradeController.js';
 import { resolveCardEffect } from './src/rules/cardRules.js';
+import {
+  buildCosmeticEventEffectPayload,
+  getNewlyCompletedColorGroups,
+  type CosmeticEventExtra,
+  type CosmeticEventTrigger,
+} from './src/services/cosmeticEventEffects.js';
+
+const emitCosmeticEventEffect = (
+  roomName: string,
+  player: Player | null | undefined,
+  trigger: CosmeticEventTrigger,
+  extra: CosmeticEventExtra = {},
+) => {
+  const payload = buildCosmeticEventEffectPayload(player, trigger, extra);
+  if (!payload) return;
+  io.to(roomName).emit('cosmetic-effect-triggered', payload);
+};
+
+const emitPropertySetCompletedEffects = (
+  roomName: string,
+  player: Player,
+  beforeProperties: readonly number[],
+  propertyIndex?: number,
+) => {
+  const newlyCompleted = getNewlyCompletedColorGroups(
+    beforeProperties,
+    player.inventory.properties,
+  );
+  for (const color of newlyCompleted) {
+    emitCosmeticEventEffect(roomName, player, 'property-set-completed', {
+      color,
+      propertyIndices: [...(colorGroups[color] || [])],
+      ...(propertyIndex !== undefined ? { propertyIndex } : {}),
+    });
+  }
+};
 
 // M0 extraction: chanceEffects / communityEffects now live in ./src/rules/cardRules.js.
 // They are pure functions that record their socket emissions instead of emitting them.
@@ -679,6 +715,11 @@ const applyCardEffect = (
               baseRent: rentResult.baseRent,
               buildingLevel: rentResult.buildingLevel,
               houseCount: rentResult.houseCount,
+            });
+            emitCosmeticEventEffect(roomName, rentResult.owner, "rent-collected", {
+              fromUid: player.uid,
+              propertyIndex: player.position,
+              amount: rentResult.rentAmount,
             });
           }
         }
@@ -1642,6 +1683,10 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
     const currentIndex = room.players.findIndex((p) => p.uid === uid);
     if (currentIndex === -1) return;
     const player = room.players[currentIndex];
+
+    // Authoritative dice-roll effect: only after the server generated the roll
+    // for the authenticated active player.
+    emitCosmeticEventEffect(roomName, player, "dice-rolled", { dice });
     
     // Reset missed turns since they are taking action
     player.missedTurns = 0;
@@ -1855,6 +1900,11 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
           buildingLevel: rentResult.buildingLevel,
           houseCount: rentResult.houseCount,
         });
+        emitCosmeticEventEffect(roomName, rentResult.owner, "rent-collected", {
+          fromUid: player.uid,
+          propertyIndex: player.position,
+          amount: rentResult.rentAmount,
+        });
       }
     }
 
@@ -2062,6 +2112,7 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
     pendingPurchases[roomName].add(propertyIndex);
 
     // Deduct money and add property to inventory
+    const beforePurchaseProperties = [...player.inventory.properties];
     player.money -= serverPrice;
     player.inventory.properties.push(propertyIndex);
 
@@ -2077,6 +2128,7 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
       propertyIndex,
       price: serverPrice,
     });
+    emitPropertySetCompletedEffects(roomName, player, beforePurchaseProperties, propertyIndex);
 
     // Update room state - include full room data with inventory
     console.log(`📤 Broadcasting room update for ${roomName}`);
@@ -2409,6 +2461,7 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
     if (auction.highestBidder) {
       const winner = room.players.find((p: any) => p.uid === auction.highestBidder);
       if (winner) {
+        const beforeAuctionProperties = [...winner.inventory.properties];
         winner.money -= auction.currentBid;
         winner.inventory.properties.push(auction.propertyIndex);
 
@@ -2426,6 +2479,12 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
           propertyIndex: auction.propertyIndex,
           price: auction.currentBid,
         });
+        emitPropertySetCompletedEffects(
+          roomName,
+          winner,
+          beforeAuctionProperties,
+          auction.propertyIndex,
+        );
       }
     } else {
       io.to(roomName).emit("auction-ended", {
@@ -2726,6 +2785,9 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
       return;
     }
 
+    const fromBeforeTradeProperties = [...fromPlayer.inventory.properties];
+    const toBeforeTradeProperties = [...toPlayer.inventory.properties];
+
     // Execute trade - transfer properties
     // From -> To
     offer.properties.forEach((prop: number) => {
@@ -2757,6 +2819,13 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
       offer,
       request,
     });
+
+    if (fromPlayer !== toPlayer) {
+      emitPropertySetCompletedEffects(roomName, fromPlayer, fromBeforeTradeProperties);
+      emitPropertySetCompletedEffects(roomName, toPlayer, toBeforeTradeProperties);
+    } else {
+      emitPropertySetCompletedEffects(roomName, fromPlayer, fromBeforeTradeProperties);
+    }
 
     io.to(roomName).emit("update-rooms", rooms);
   });
@@ -3544,6 +3613,7 @@ const playBotTurn = async (roomName: string, botUid: string) => {
 
   const dice = Math.floor(Math.random() * 6) + 1;
   io.to(roomName).emit("dice-rolled", { uid: botUid, dice });
+  emitCosmeticEventEffect(roomName, player, "dice-rolled", { dice });
 
   const oldPos = player.position;
   let newPos = (player.position + dice) % 40;
@@ -3655,6 +3725,11 @@ const playBotTurn = async (roomName: string, botUid: string) => {
            buildingLevel: rentResult.buildingLevel,
            houseCount: rentResult.houseCount,
          });
+         emitCosmeticEventEffect(roomName, rentResult.owner, "rent-collected", {
+           fromUid: player.uid,
+           propertyIndex: player.position,
+           amount: rentResult.rentAmount,
+         });
       } else {
          const amountPaid = player.money;
          player.money = 0;
@@ -3686,9 +3761,16 @@ const playBotTurn = async (roomName: string, botUid: string) => {
          else willBuy = Math.random() > 0.6;
        }
        if (willBuy) {
+         const beforeBotPurchaseProperties = [...player.inventory.properties];
          player.money -= price;
          player.inventory.properties.push(player.position);
          io.to(roomName).emit("property-bought", { uid: player.uid, propertyIndex: player.position, price });
+         emitPropertySetCompletedEffects(
+           roomName,
+           player,
+           beforeBotPurchaseProperties,
+           player.position,
+         );
        }
     }
 
