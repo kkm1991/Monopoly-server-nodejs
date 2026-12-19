@@ -38,6 +38,7 @@ export const registerRoomHandlers = (socket: Socket) => {
             dice_skin: economyAndCosmetics.dice_skin,
             board_theme: economyAndCosmetics.board_theme,
             avatar: economyAndCosmetics.avatar,
+            effect: economyAndCosmetics.effect || "default",
           },
           inventory: {
             chanceCards: [],
@@ -74,6 +75,7 @@ export const registerRoomHandlers = (socket: Socket) => {
         dice_skin: economyAndCosmetics.dice_skin,
         board_theme: economyAndCosmetics.board_theme,
         avatar: economyAndCosmetics.avatar,
+        effect: economyAndCosmetics.effect || "default",
       };
 
       socket.join(roomName);
@@ -121,6 +123,7 @@ export const registerRoomHandlers = (socket: Socket) => {
         dice_skin: economyAndCosmetics.dice_skin,
         board_theme: economyAndCosmetics.board_theme,
         avatar: economyAndCosmetics.avatar,
+        effect: economyAndCosmetics.effect || "default",
       },
       inventory: {
         chanceCards: [],

@@ -134,7 +134,7 @@ export const fetchPlayerEconomy = async (uid: string) => {
     });
     if (!response.ok) {
       console.error(`❌ API error (${response.status}) fetching economy for ${uid}:`, await response.text());
-      return { coins: 0, gems: 0, dice_skin: 'default', board_theme: 'default', avatar: 'default' };
+      return { coins: 0, gems: 0, dice_skin: 'default', board_theme: 'default', avatar: 'default', effect: 'default' };
     }
     const data = await response.json();
     console.log(`✅ Fetched economy for ${uid}: ${data.coins} coins, skin: ${data.dice_skin}`);
@@ -142,7 +142,7 @@ export const fetchPlayerEconomy = async (uid: string) => {
   } catch (error) {
     console.error(`❌ Network error fetching economy from ${url}:`, error);
   }
-  return { coins: 0, gems: 0, dice_skin: 'default', board_theme: 'default', avatar: 'default' };
+  return { coins: 0, gems: 0, dice_skin: 'default', board_theme: 'default', avatar: 'default', effect: 'default' };
 };
 
 export const rewardPlayers = async (winnerUid: string, players: any[], coinsCost: number = 50, originalPlayerCount?: number): Promise<{ winnerReward: number; participantReward: number }> => {

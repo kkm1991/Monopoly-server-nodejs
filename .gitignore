@@ -4,6 +4,9 @@
 # production build
 /dist
 
+# test build output (tsconfig.test.json)
+.test-dist
+
 # environment variables
 .env
 .env.local

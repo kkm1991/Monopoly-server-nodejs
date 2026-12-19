@@ -1,0 +1,24 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "types": ["node"],
+    "baseUrl": ".",
+    "paths": {
+      "vitest": ["./test/shim/vitest"]
+    }
+  },
+  "include": [
+    "src/rules/**/*.ts",
+    "src/types/**/*.ts",
+    "src/utils/**/*.ts",
+    "src/services/**/*.ts",
+    "src/handlers/**/*.ts",
+    "src/controllers/**/*.ts",
+    "src/state/**/*.ts",
+    "src/security/**/*.ts",
+    "server.ts",
+    "test/**/*.ts"
+  ],
+  "exclude": ["node_modules", "dist", ".test-dist"]
+}

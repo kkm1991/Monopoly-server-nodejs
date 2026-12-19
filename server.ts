@@ -92,7 +92,12 @@ const CAPACITY_BLOCK_THRESHOLD = 0.95; // 95% = block room creation
 
 // Voice feature tracking (module level)
 const voiceChannels: Record<string, Set<string>> = {};
-const voiceMessageChunks: Record<string, { chunks: Buffer[]; timestamp: number }> = {};
+// M2a (M-6): each in-flight voice message records its owner so only that
+// socket/user may append chunks, plus the room it will be published to.
+const voiceMessageChunks: Record<
+  string,
+  { chunks: Buffer[]; timestamp: number; ownerUid: string; ownerSocketId: string; roomName: string }
+> = {};
 // Configure CORS with dynamic origin matching for credentials support
 const allowedOrigins = [
   "https://monopoly-project-phi.vercel.app",
@@ -122,6 +127,71 @@ app.use(cors({
   methods: ["GET", "POST"],
   credentials: true
 }));
+
+/**
+ * POST /internal/admin-push  (M2a)
+ *
+ * Server-to-server only: called by the Next.js API route, never by a browser.
+ * The handler trusts nothing from the caller beyond a claim of identity, which
+ * it re-verifies against `users.role` before delivering anything, so a leaked
+ * internal key alone cannot push notifications.
+ */
+app.post("/internal/admin-push", async (req, res) => {
+  const auth = verifyInternalRequest(
+    req.headers["x-internal-key"],
+    process.env.SERVER_API_KEY,
+    req.headers["x-requester-uid"],
+  );
+
+  if (!auth.ok) {
+    console.warn(`[SECURITY] Rejected internal admin-push (${auth.reason})`);
+    return res.status(auth.status).json({ error: "Not authorized" });
+  }
+
+  // Independent authority check: the requester must be an admin *right now*.
+  if (!(await isAdminUser(auth.requesterUid))) {
+    console.warn(`[SECURITY] Internal admin-push refused: requester lacks the admin role`);
+    return res.status(403).json({ error: "Not authorized" });
+  }
+
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const outcome = adminPush.authorize(
+    { notification: body.notification, targetUserId: body.targetUserId },
+    true,
+  );
+
+  if (!outcome.ok) {
+    const status = outcome.reason === "rate-limited" ? 429 : outcome.reason === "unauthorized" ? 403 : 400;
+    return res.status(status).json({ error: "Invalid notification payload", reason: outcome.reason });
+  }
+
+  const notification = sanitizeNotification((body.notification ?? {}) as unknown);
+  if (!notification) {
+    return res.status(400).json({ error: "Invalid notification payload" });
+  }
+
+  let delivered = 0;
+  if (outcome.scope === "user") {
+    const target = onlineUsers.get(body.targetUserId as string);
+    if (target) {
+      for (const sid of target.socketIds) {
+        io.to(sid).emit("new-notification", notification);
+        delivered += 1;
+      }
+    }
+  } else {
+    for (const [, userData] of onlineUsers.entries()) {
+      for (const sid of userData.socketIds) {
+        io.to(sid).emit("new-notification", notification);
+        delivered += 1;
+      }
+    }
+  }
+
+  // `emit` confirms the server queued the packet; it is not a delivery receipt
+  // from each client. `delivered` therefore counts sockets, not acknowledgements.
+  return res.json({ ok: true, scope: outcome.scope, delivered });
+});
 
  
 
@@ -242,7 +312,39 @@ const io = new Server(server, {
 });
 
 import { initSocketService, broadcastToRoom } from './src/services/socketService.js';
+import { AdminPushAuthorizer, sanitizeNotification } from './src/security/adminAuthorization.js';
+import { consumeTicket, startTicketCleanup } from './src/security/ticketStore.js';
+import { isAdminUser, getUsernameByUid, areFriends } from './src/security/adminRole.js';
+import { authorizePlayerAction, ownsPlayer, isRoomHost, selectNextHost } from './src/security/socketIdentity.js';
+import { resolveCosmeticsUpdate } from './src/security/cosmeticsUpdate.js';
+import { verifyInternalRequest } from './src/security/internalAuth.js';
+import { settleBankruptcy, findNextTurnIndex } from './src/rules/bankruptcyRules.js';
 initSocketService(io);
+
+// M2a: every Socket.IO connection must present a single-use ticket. This runs
+// before any handler is registered, so an unauthenticated socket never reaches
+// gameplay code. There is no bypass: a missing, malformed, expired, reused or
+// unknown ticket - and any database failure - rejects the connection.
+io.use(async (socket, next) => {
+  const ticket = (socket.handshake.auth as Record<string, unknown> | undefined)?.ticket;
+  const result = await consumeTicket(ticket);
+
+  if (!result.ok) {
+    // Generic message: the client must not learn which check failed.
+    return next(new Error('unauthorized'));
+  }
+
+  // Identity is bound here and only here. Handlers trust this, never a payload.
+  socket.data.uid = result.uid;
+  next();
+});
+
+startTicketCleanup();
+
+// M2a: M1 payload hardening + rate limiting, now driven by the database role
+// instead of a shared admin key. Hoisted so the internal HTTP endpoint below
+// can use the same instance.
+const adminPush = new AdminPushAuthorizer();
 
 const chanceDeck = [...Array(16)].map((_, i) => i + 1);
 const communityDeck = [...Array(16)].map((_, i) => i + 1);
@@ -262,10 +364,71 @@ import { propertyRentData, colorGroups } from './src/utils/constants.js';
 import { Player, CardOffer, Room } from './src/types/index.js';
 
 // In-memory rooms
-import { rooms, gameTimers, propertyBuildings, activeAuctions, pendingPurchases, animatingPlayers, turnCooldowns } from './src/services/gameState.js';
+import { rooms, gameTimers, propertyBuildings, activeAuctions, pendingPurchases, animatingPlayers, turnCooldowns, startingGames } from './src/services/gameState.js';
+// M4: R-1 (turn ownership) and R-2 (duplicate start) guards, extracted so the
+// decision logic is unit-tested directly rather than by source inspection.
+import { verifyActiveTurn, claimGameStart, releaseGameStart, planEntryFees } from './src/services/gameGuards.js';
 
-// Online user tracking for friends system: userId -> { socketId, friendIds }
-const onlineUsers = new Map<string, { socketId: string; friendIds: string[] }>();
+// Online user tracking for friends system: userId -> { socketIds, friendIds }
+// M2a: presence is keyed by the verified `socket.data.uid`, and a user may hold
+// several sockets (phone + laptop). A user is online while the set is non-empty
+// and only becomes offline when the last socket goes away.
+//
+// ============================================================================
+// I-2: SINGLE-INSTANCE ASSUMPTION — READ BEFORE SCALING
+// ============================================================================
+// This Map, `rooms`, `activeAuctions`, `voiceChannels`, `voiceMessageChunks`
+// and `animatingPlayers` are PLAIN IN-PROCESS STATE. They are not replicated and
+// there is no Socket.IO adapter configured (see the `new Server(...)` options
+// below: no `adapter` property, no Redis dependency in package.json).
+//
+// That is safe for exactly ONE server process. With two or more instances
+// behind a load balancer:
+//   * presence is fragmented — a user on instance A is invisible to friends
+//     connected to instance B, shown as offline;
+//   * `io.to(roomName).emit(...)` only reaches sockets on the emitting process,
+//     so players in the same room on different instances see divergent game
+//     state (silently, which is worse than an error);
+//   * friend notifications, auctions, voice signalling and turn timers are all
+//     per-process and would double-fire or miss targets.
+//
+// Multi-instance operation REQUIRES, at minimum: the Redis adapter
+// (`@socket.io/redis-adapter`) so broadcasts cross processes; `rooms` and the
+// other game state moved into shared storage; and sticky sessions if HTTP
+// long-polling is left enabled (see `transports` below).
+//
+// This is NOT implemented, and must not be claimed. The socket ticket store is
+// the exception: it is fully database-backed (`socket_tickets`), so single-use
+// consumption is correct across any number of instances.
+//
+// The actual replica count of the Waifly deployment has NOT been verified from
+// evidence in this repository. Do not assume one; confirm it before scaling.
+// ============================================================================
+const onlineUsers = new Map<string, { socketIds: Set<string>; friendIds: string[] }>();
+
+/** Registers a socket for a verified user, returning true if they just came online. */
+const registerOnlineSocket = (uid: string, socketId: string, friendIds: string[]): boolean => {
+  const entry = onlineUsers.get(uid);
+  if (entry) {
+    entry.socketIds.add(socketId);
+    entry.friendIds = friendIds;
+    return false; // already online on another device
+  }
+  onlineUsers.set(uid, { socketIds: new Set([socketId]), friendIds });
+  return true;
+};
+
+/** Removes a socket, returning the user's remaining socket ids (empty = offline). */
+const unregisterOnlineSocket = (uid: string, socketId: string): { remaining: number; friendIds: string[] } => {
+  const entry = onlineUsers.get(uid);
+  if (!entry) return { remaining: 0, friendIds: [] };
+  entry.socketIds.delete(socketId);
+  if (entry.socketIds.size === 0) {
+    onlineUsers.delete(uid);
+    return { remaining: 0, friendIds: entry.friendIds };
+  }
+  return { remaining: entry.socketIds.size, friendIds: entry.friendIds };
+};
 
 // Helper to deduplicate players in a room by uid
 const deduplicatePlayers = <T extends { uid: string }>(players: T[]): T[] => {
@@ -301,6 +464,45 @@ const emitRoomsToSocket = (socket: any) => {
   socket.emit("update-rooms", { rooms: deduplicatedRooms, serverTime: Date.now() });
 };
 
+/**
+ * M2a (L-4): host transfer.
+ *
+ * When the host leaves (explicitly or by disconnecting), the room would
+ * otherwise keep a `creatorUid` that no longer belongs to anyone present, and
+ * every host-only action — start, kick, add/remove bot, delete, auctions —
+ * would be permanently unavailable. This promotes a remaining eligible player.
+ *
+ * Policy (only what the existing design safely implies):
+ *   - the next host is a connected human player, never a bot;
+ *   - disconnected, surrendered and bankrupt players are skipped;
+ *   - if nobody is eligible the room keeps its previous `creatorUid`; the room
+ *     is either empty (and about to be deleted) or has only bots left.
+ *
+ * There is deliberately no client-facing "make me host" event: promotion is
+ * server-side only, so authority can never be requested by a client.
+ */
+const transferHostIfNeeded = (roomName: string, room: any, previousHostUid: string) => {
+  if (!room || room.creatorUid !== previousHostUid) return;
+
+  const nextHostUid = selectNextHost(previousHostUid, room.players);
+  if (!nextHostUid) {
+    console.log(`👑 No eligible player to take over as host in ${roomName}`);
+    return;
+  }
+
+  room.creatorUid = nextHostUid;
+  const newHost = room.players.find((p: any) => p.uid === nextHostUid);
+  console.log(`👑 Host of ${roomName} transferred to ${newHost?.name ?? nextHostUid}`);
+
+  io.to(roomName).emit("host-transferred", {
+    roomName,
+    previousHostUid,
+    newHostUid: nextHostUid,
+    newHostName: newHost?.name ?? "",
+    message: `${newHost?.name ?? "A player"} is now the host`,
+  });
+};
+
 // Removed local declarations of state variables already imported from gameState.js above
 
 
@@ -308,184 +510,10 @@ const emitRoomsToSocket = (socket: any) => {
 
 import { calculateRent, checkWinCondition, hasColorMonopoly, nearestCell, nearestUtility, railroads, utilities, findPropertyOwner, endGame, startGameTimer } from './src/services/gameLogic.js';
 import { registerTradeHandlers } from './src/controllers/tradeController.js';
+import { resolveCardEffect } from './src/rules/cardRules.js';
 
-const chanceEffects: Record<number, (player: Player, room: Room) => void> = {
-  1: (p, room) => {
-    // စတင် (GO) သို့ တိုက်ရိုက်သွားပါ
-    p.position = 0;
-    p.money += 200;
-    io.to(room.name).emit("collect-money", { uid: p.uid, reason: "card" });
-  },
-  2: (p, room) => {
-    // ပုဂံ သို့ သွားပါ (Pass GO = get 200)
-    if (p.position > 34) {
-      p.money += 200; // Passed GO
-      io.to(room.name).emit("collect-money", { uid: p.uid, reason: "card" });
-    }
-    p.position = 34;
-  },
-  3: (p, room) => {
-    // မေမြို့ သို့ သွားပါ (Pass GO = get 200)
-    if (p.position > 24) {
-      p.money += 200; // Passed GO
-      io.to(room.name).emit("collect-money", { uid: p.uid, reason: "card" });
-    }
-    p.position = 24;
-  },
-  4: (p) => {
-    // အနီးဆုံး လျှပ်စစ်/ရေပေးဝေရေးဌာနသို့ သွားပါ
-    p.position = nearestUtility(p.position);
-  },
-  5: (p) => {
-    // အနီးဆုံး ဘူတာ/ဆိပ်ကမ်း သို့ သွားပါ
-    p.position = nearestCell(p.position);
-  },
-  6: (p) => {
-    // ဘဏ်မှ အတိုးရငွေ ၅၀ ပေါင်းထည့်ပေးပါ
-    p.money += 50;
-  },
-  7: (p) => {
-    // အချုပ်ခန်းမှ အခမဲ့ထွက်ခွင့်ကတ်ကို inventory ထဲ ထည့်ပါ
-    p.inventory.chanceCards.push(7);
-  },
-  8: (p, room) => {
-    // လက်ရှိနေရာမှ ၃ ကွက် နောက်ဆုတ်ပါ
-    p.position = (p.position - 3 + 40) % 40;
-
-    // Check new position effects
-    if (p.position === 0) {
-      // Landed on GO (from 3) -> Collect 200
-      p.money += 200;
-      io.to(room.name).emit("collect-money", { uid: p.uid, reason: "card" });
-    } else if (p.position === 33) {
-      // Landed on Community Chest (from 36) -> Draw Card
-      p.inCardDraw = true;
-      io.to(room.name).emit("before-draw", {
-        type: "community",
-        uid: p.uid,
-      });
-      console.log(
-        `Player ${p.name} moved back to Community Chest -> Triggering draw`,
-      );
-    } else if (p.position === 38) {
-      // Landed on Luxury Tax (from 1) -> Pay 100
-      p.money -= 100;
-      io.to(room.name).emit("tax-paid", { uid: p.uid, amount: 100 });
-    } else if (p.position === 4) {
-      // Landed on Income Tax (from 7) -> Pay 200
-      p.money -= 200;
-      io.to(room.name).emit("tax-paid", { uid: p.uid, amount: 200 });
-    }
-  },
-  9: (p) => {
-    // အချုပ်ခန်းသို့ တိုက်ရိုက်သွားပါ
-    p.position = 10;
-  },
-  10: (p) => {
-    // အိမ်/ဟိုတယ် ပြုပြင်စရိတ် ၂၅ နှုတ်ပါ
-    p.money -= 25;
-  },
-  11: (p) => {
-    // ဒဏ်ကြေး ၁၅ နှုတ်ပါ
-    p.money -= 15;
-  },
-  12: (p) => {
-    // မင်္ဂလာဒုံလေဆိပ် သို့ သွားပါ
-    p.position = 35;
-  },
-  13: (p) => {
-    // ရန်ကုန် သို့ သွားပါ
-    p.position = 39;
-  },
-  14: (p, room) => {
-    // ဥက္ကဋ္ဌဖြစ်၍ အခြားသူများကို တစ်ဦးလျှင် ၅၀ စီ ပေးပါ
-    const others = room.players.filter((pl: Player) => pl.uid !== p.uid);
-    p.money -= 50 * others.length;
-    others.forEach((pl: Player) => (pl.money += 50));
-  },
-  15: (p) => {
-    // အဆောက်အဦးချေးငွေ သက်တမ်းစေ့၍ ၁၅၀ ရပါ
-    p.money += 150;
-  },
-  16: (p) => {
-    // ပြိုင်ပွဲနိုင်၍ ၁၀၀ ရပါ
-    p.money += 100;
-  },
-};
-
-// Community Chest (ပဟေဠိ) ကတ်များ၏ Logic
-const communityEffects: Record<number, (player: Player, room: Room) => void> = {
-  1: (p, room) => {
-    // စတင် (GO) သို့ တိုက်ရိုက်သွားပါ
-    p.position = 0;
-    p.money += 200;
-    io.to(room.name).emit("collect-money", { uid: p.uid, reason: "card" });
-  },
-  2: (p) => {
-    // ဘဏ်အမှားကြောင့် ၂၀၀ ရပါ
-    p.money += 200;
-  },
-  3: (p) => {
-    // ဆရာဝန်ခ ၅၀ ပေးဆောင်ပါ
-    p.money -= 50;
-  },
-  4: (p) => {
-    // ရှယ်ယာရောင်းရငွေ ၅၀ ရပါ
-    p.money += 50;
-  },
-  5: (p) => {
-    // အချုပ်ခန်းမှ အခမဲ့ထွက်ခွင့်ကတ်ကို inventory ထဲ ထည့်ပါ
-    p.inventory.communityChestCards.push(5);
-  },
-  6: (p) => {
-    // အချုပ်ခန်းသို့ တိုက်ရိုက်သွားပါ
-    p.position = 10;
-  },
-  7: (p, room) => {
-    // အော်ပရာပွဲအတွက် အခြားသူများဆီမှ ၅၀ စီ ရယူပါ
-    const others = room.players.filter((pl: Player) => pl.uid !== p.uid);
-    p.money += 50 * others.length;
-    others.forEach((pl: Player) => (pl.money -= 50));
-  },
-  8: (p) => {
-    // အားလပ်ရက်စုငွေ ၁၀၀ ရပါ
-    p.money += 100;
-  },
-  9: (p) => {
-    // အခွန်ပြန်အမ်းငွေ ၂၀ ရပါ
-    p.money += 20;
-  },
-  10: (p, room) => {
-    // မွေးနေ့လက်ဆောင်အဖြစ် အခြားသူများဆီမှ ၁၀ စီ ရယူပါ
-    const others = room.players.filter((pl: Player) => pl.uid !== p.uid);
-    p.money += 10 * others.length;
-    others.forEach((pl: Player) => (pl.money -= 10));
-  },
-  11: (p) => {
-    // အာမခံကြေး ၁၀၀ ရပါ
-    p.money += 100;
-  },
-  12: (p) => {
-    // ဆေးရုံစရိတ် ၁၀၀ ပေးဆောင်ပါ
-    p.money -= 100;
-  },
-  13: (p) => {
-    // ကျောင်းလစာ ၅၀ ပေးဆောင်ပါ
-    p.money -= 50;
-  },
-  14: (p) => {
-    // အတိုင်ပင်ခံကြေး ၂၅ ရပါ
-    p.money += 25;
-  },
-  15: (p) => {
-    // အလှမယ်ပြိုင်ပွဲဆုကြေး ၁၀ ရပါ
-    p.money += 10;
-  },
-  16: (p) => {
-    // အမွေရငွေ ၁၀၀ ရပါ
-    p.money += 100;
-  },
-};
+// M0 extraction: chanceEffects / communityEffects now live in ./src/rules/cardRules.js.
+// They are pure functions that record their socket emissions instead of emitting them.
 /**
  * ကတ်များ၏ အကျိုးသက်ရောက်မှုကို လက်တွေ့အသုံးချသော Function
  * @param roomName - လက်ရှိအခန်းအမည်
@@ -493,34 +521,31 @@ const communityEffects: Record<number, (player: Player, room: Room) => void> = {
  * @param deckType - Chance (ကံစမ်းမဲ) သို့မဟုတ် Community (ပဟေဠိ)
  * @param cardId - ဆွဲလိုက်သော ကတ်၏ နံပါတ် (ID)
  */
+// M0 extraction: the deck tables now live in ./src/rules/cardRules.js as pure
+// functions. applyCardEffect keeps its signature and all of its side effects
+// (logging, move-result, rent, bankruptcy, update-rooms) but delegates steps 1-4
+// (room lookup, player lookup, deck selection, card lookup + inCardDraw reset)
+// to resolveCardEffect.
 const applyCardEffect = (
   roomName: string,
   uid: string,
   deckType: string,
   cardId: number,
 ) => {
-  // ၁။ အခန်း (Room) ရှိမရှိ အရင်စစ်မည်
   const room = rooms[roomName];
   if (!room) return;
 
-  // ၂။ ကတ်ဆွဲသည့် Player ကို ရှာမည်
-  const player = room.players.find((p) => p.uid === uid);
-  if (!player) return;
+  // Preserve the original early return: a missing player never reaches the
+  // update-rooms emit. resolveCardEffect repeats this lookup so that the pure
+  // module stays self-contained.
+  const existingPlayer = room.players.find((p) => p.uid === uid);
+  if (!existingPlayer) return;
 
-  // ၃။ Deck အမျိုးအစားအလိုက် အသုံးပြုမည့် Logic Map ကို ရွေးချယ်မည်
-  // Chance ဖြစ်လျှင် chanceEffects ကိုသုံးပြီး၊ မဟုတ်လျှင် communityEffects ကိုသုံးမည်
-  const effectMap = deckType === "chance" ? chanceEffects : communityEffects;
+  const resolved = resolveCardEffect(room, uid, deckType, cardId);
 
-  // ၄။ Card ID နှင့် ကိုက်ညီသော Logic ရှိမရှိ စစ်ဆေးပြီး Run မည်
-  if (effectMap[cardId]) {
-    const oldPos = player.position;
-
-    // Reset inCardDraw BEFORE applying effect.
-    // This allows the effect (e.g. Card 8) to set it back to true if a new draw is triggered.
-    player.inCardDraw = false;
-
-    // သက်ဆိုင်ရာ function ထဲသို့ player နှင့် room data များ ပေးပို့လိုက်သည်
-    effectMap[cardId](player, room);
+  if (resolved) {
+    const player = resolved.player;
+    const oldPos = resolved.oldPosition;
 
     console.log(
       `✅ Applied ${deckType} card ID ${cardId} for player ${player.name}`,
@@ -663,6 +688,8 @@ const applyCardEffect = (
     // player.inCardDraw = false; // Moved to before effect application
   } else {
     // logic မရှိသေးသော ကတ်နံပါတ်ဆိုလျှင် log ထုတ်ပြမည်
+    // An unknown card id still falls through to the update-rooms emit below,
+    // exactly as it did before the extraction.
     console.log(`⚠️ No logic defined for ${deckType} card ID: ${cardId}`);
   }
 
@@ -741,6 +768,12 @@ io.on("connection", (socket) => {
 
   // Create a new room
   socket.on("create-room", async ({ roomName, maxPlayers, user }) => {
+    // M2a: room ownership is bound to the authenticated identity. `user.uid`
+    // came from the payload, so anyone could create a room as somebody else.
+    const creatorUid = socket.data.uid;
+    if (!creatorUid) return;
+    const creatorName = (await getUsernameByUid(creatorUid)) ?? user?.name ?? "Player";
+
     // Check server capacity before allowing room creation
     const currentConns = io.engine.clientsCount || 0;
     const capacityRatio = currentConns / MAX_CONNECTIONS;
@@ -759,16 +792,16 @@ io.on("connection", (socket) => {
     }
 
     // Fetch player's wins and economy/cosmetics from database
-    const playerWins = await fetchPlayerWins(user.uid);
-    const economyAndCosmetics = await fetchPlayerEconomy(user.uid);
+    const playerWins = await fetchPlayerWins(creatorUid);
+    const economyAndCosmetics = await fetchPlayerEconomy(creatorUid);
 
     rooms[roomName] = {
       name: roomName,
-      creatorUid: user.uid,
+      creatorUid,
       players: [
         {
-          uid: user.uid,
-          name: user.name,
+          uid: creatorUid,
+          name: creatorName,
           socketId: socket.id,
           identifier: user.identifier,
           money: 1500,
@@ -781,6 +814,7 @@ io.on("connection", (socket) => {
             dice_skin: economyAndCosmetics.dice_skin,
             board_theme: economyAndCosmetics.board_theme,
             avatar: economyAndCosmetics.avatar,
+            effect: economyAndCosmetics.effect || "default",
           },
           inventory: {
             chanceCards: [],
@@ -799,7 +833,15 @@ io.on("connection", (socket) => {
   });
 
   // Join existing room
+  // M2a (C-1): identity is taken ONLY from the authenticated socket. The payload
+  // used to supply `user.uid`, which let any authenticated user reclaim another
+  // player's seat by having `existingPlayer.socketId` rewritten to their socket,
+  // or inject an arbitrary uid into the roster. `user` is still read for
+  // cosmetic/presentation fields, but never for identity.
   socket.on("join-room", async ({ roomName, user }) => {
+    const joinerUid = socket.data.uid;
+    if (!joinerUid) return;
+
     const room = rooms[roomName];
     if (!room) {
       socket.emit("error", "Room does not exist");
@@ -811,19 +853,41 @@ io.on("connection", (socket) => {
       return;
     }
 
+    // A payload uid may be echoed by the client for display, but a mismatch means
+    // the client is trying to join as somebody else: refuse rather than ignore,
+    // so the attempt is visible instead of silently succeeding as someone else.
+    const claimedUid = user?.uid;
+    if (claimedUid !== undefined && claimedUid !== null && claimedUid !== joinerUid) {
+      socket.emit("error", "You can only join a room as yourself");
+      return;
+    }
+
     // Check if player already exists in the room (reconnecting or taking over)
-    const existingPlayer = room.players.find((p) => p.uid === user.uid);
+    // Only the owner of this seat can match, because joinerUid cannot be forged.
+    const existingPlayer = room.players.find((p) => p.uid === joinerUid);
     if (existingPlayer) {
+      // C-1 (same-tab / multi-device case): this seat is already held by a LIVE
+      // socket. Rewriting `socketId` here would let a second tab or device of the
+      // SAME user silently take the seat away from the first, which is the same
+      // takeover mechanism as the payload-spoofing bug. Only a seat whose socket
+      // has gone away may be reclaimed.
+      const seatIsLive = !existingPlayer.disconnected && typeof existingPlayer.socketId === "string" && existingPlayer.socketId !== "";
+      if (seatIsLive && existingPlayer.socketId !== socket.id) {
+        socket.emit("error", "You are already in this room in another tab or device");
+        return;
+      }
+
       // Reconnect the player - update socket ID and status
       existingPlayer.disconnected = false;
       existingPlayer.socketId = socket.id;
 
       // Refresh their cosmetics returning from the shop
-      const economyAndCosmetics = await fetchPlayerEconomy(user.uid);
+      const economyAndCosmetics = await fetchPlayerEconomy(joinerUid);
       existingPlayer.equippedItems = {
         dice_skin: economyAndCosmetics.dice_skin,
         board_theme: economyAndCosmetics.board_theme,
         avatar: economyAndCosmetics.avatar,
+        effect: economyAndCosmetics.effect || "default",
       };
 
       console.log(`🔌 Player ${existingPlayer.name} reconnected/joined back to ${roomName}`);
@@ -852,13 +916,17 @@ io.on("connection", (socket) => {
     }
 
     // Fetch player's wins and economy/cosmetics from database
-    const playerWins = await fetchPlayerWins(user.uid);
-    const economyAndCosmetics = await fetchPlayerEconomy(user.uid);
+    const playerWins = await fetchPlayerWins(joinerUid);
+    const economyAndCosmetics = await fetchPlayerEconomy(joinerUid);
+
+    // Display name comes from the database, not the payload, so a client cannot
+    // join under another player's name.
+    const joinerName = (await getUsernameByUid(joinerUid)) ?? user?.name ?? "Player";
 
     room.players.push({
-      uid: user.uid,
-      name: user.name,
-      identifier: user.identifier,
+      uid: joinerUid,
+      name: joinerName,
+      identifier: user?.identifier,
       socketId: socket.id,
       money: 1500,
       position: 0,
@@ -870,6 +938,7 @@ io.on("connection", (socket) => {
         dice_skin: economyAndCosmetics.dice_skin,
         board_theme: economyAndCosmetics.board_theme,
         avatar: economyAndCosmetics.avatar,
+        effect: economyAndCosmetics.effect || "default",
       },
       inventory: {
         chanceCards: [],
@@ -889,6 +958,12 @@ io.on("connection", (socket) => {
     if (!room) return;
     if (room.status !== "waiting") {
       socket.emit("error", "Can only add bots before the game starts");
+      return;
+    }
+    // M2a (M-2): bot management is a host control (it changes who is in the
+    // game), so membership alone is not enough.
+    if (!isRoomHost(socket.data.uid, room)) {
+      socket.emit("error", "Only the host can add bots");
       return;
     }
     if (room.players.length >= room.maxPlayers) {
@@ -927,6 +1002,18 @@ io.on("connection", (socket) => {
     const room = rooms[roomName];
     if (!room) return;
 
+    // M2a (M-2): host-only, and only bots may be removed through this path.
+    if (!isRoomHost(socket.data.uid, room)) {
+      socket.emit("error", "Only the host can remove bots");
+      return;
+    }
+
+    const botTarget = room.players.find((p) => p.uid === botUid);
+    if (!botTarget || !botTarget.isBot) {
+      socket.emit("error", "That player is not a bot");
+      return;
+    }
+
     // Remove bot from processing set if it's currently taking a turn
     const botKey = `${roomName}_${botUid}`;
     if (processingBots.has(botKey)) {
@@ -955,9 +1042,18 @@ io.on("connection", (socket) => {
   });
 
   // Leave room
-  socket.on("leave-room", ({ roomName, uid }) => {
+  socket.on("leave-room", ({ roomName, uid: claimedUid }) => {
     const room = rooms[roomName];
     if (!room) return;
+
+    // M2a: a player may only leave the room as themselves; nobody can remove
+    // somebody else's player by naming their uid.
+    const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid);
+    if (!auth.ok) {
+      if (auth.reason === "forbidden") socket.emit("error", "You can only act for your own player");
+      return;
+    }
+    const uid = auth.uid;
 
     const leavingPlayer = room.players.find(p => p.uid === uid);
     
@@ -1002,17 +1098,31 @@ io.on("connection", (socket) => {
       }
     }
 
+    // M2a (L-4): host transfer. If the departing player is the host, promote a
+    // remaining eligible player so the room never becomes unadministrable.
+    if (room.creatorUid === uid && rooms[roomName]) {
+      transferHostIfNeeded(roomName, room, uid);
+    }
+
     socket.leave(roomName);
     emitRooms();
   });
 
   // ================= Surrender (Stop playing but watch) =================
-  socket.on("surrender", ({ roomName, uid }) => {
+  socket.on("surrender", ({ roomName, uid: claimedUid }) => {
     const room = rooms[roomName];
     if (!room || room.status !== "in-game") {
       socket.emit("error", "Cannot surrender - game not in progress");
       return;
     }
+
+    // M2a: only the owner may surrender their own player.
+    const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid);
+    if (!auth.ok) {
+      if (auth.reason === "forbidden") socket.emit("error", "You can only act for your own player");
+      return;
+    }
+    const uid = auth.uid;
 
     const player = room.players.find((p) => p.uid === uid);
     if (!player) {
@@ -1074,101 +1184,36 @@ io.on("connection", (socket) => {
     }
   });
 
-  // ================= Declare Bankruptcy (Lost but watch) =================
-  socket.on("declare-bankruptcy", ({ roomName, uid, ownerUid, debtAmount }) => {
-    const room = rooms[roomName];
-    if (!room || room.status !== "in-game") {
-      socket.emit("error", "Cannot declare bankruptcy - game not in progress");
-      return;
-    }
-
-    const player = room.players.find((p) => p.uid === uid);
-    const owner = room.players.find((p) => p.uid === ownerUid);
-    if (!player) {
-      socket.emit("error", "Player not found");
-      return;
-    }
-
-    // Return all assets to bank before bankruptcy
-    returnAssetsToBank(roomName, player);
-
-    // Mark player as bankrupt
-    const amountPaid = player.money;
-    player.money = 0;
-    player.bankrupt = true;
-    player.isActive = false;
-    
-    if (owner) {
-      owner.money += amountPaid;
-    }
-
-    console.log(`💀 ${player.name} declared BANKRUPTCY! Paid Ks ${amountPaid} to ${owner?.name || 'bank'}`);
-
-    // Broadcast bankruptcy to all players
-    io.to(roomName).emit("player-bankrupt", {
-      uid: player.uid,
-      name: player.name,
-      debtAmount: debtAmount - amountPaid,
-      paidAmount: amountPaid,
-      ownerUid: ownerUid,
-      ownerName: owner?.name || "Bank",
-    });
-
-    // Check if game should end
-    const winCheck = checkWinCondition(roomName);
-    if (winCheck.hasWinner && winCheck.winner) {
-      console.log(`🏆 Game ending in ${roomName} (bankruptcy)`);
-      endGame(roomName, winCheck.winner, "last-standing");
-    } else {
-      // Pass turn to next active player
-      const currentIndex = room.players.findIndex((p) => p.uid === uid);
-      let nextIndex = (currentIndex + 1) % room.players.length;
-      
-      // Find next non-surrendered/non-bankrupt/non-disconnected player
-      let loops = 0;
-      while ((room.players[nextIndex]?.surrendered || room.players[nextIndex]?.bankrupt || room.players[nextIndex]?.disconnected) && loops < room.players.length) {
-        nextIndex = (nextIndex + 1) % room.players.length;
-        loops++;
-      }
-      
-      if (!room.players[nextIndex]?.surrendered && !room.players[nextIndex]?.bankrupt && !room.players[nextIndex]?.disconnected) {
-        room.players = room.players.map((p, i) => ({
-          ...p,
-          isActive: i === nextIndex,
-        }));
-        
-        io.to(roomName).emit("next-turn", {
-          nextPlayerUid: room.players[nextIndex].uid,
-          nextPlayerIndex: nextIndex,
-          lastTurnTimestamp: room.lastTurnTimestamp || Date.now(),
-          turnDuration: room.players[nextIndex].disconnected ? 10 : 30,
-          serverTime: Date.now(),
-        });
-      }
-      
-      io.to(roomName).emit("update-rooms", rooms);
-    }
-  });
+  // H-04: a second `declare-bankruptcy` registration used to live here. socket.io
+  // keeps both listeners, so the body below ran twice per emit (assets returned twice,
+  // `player-bankrupt` emitted twice). Removed; see the "Declare Bankruptcy" handler
+  // further down for the surviving, prompt-aware implementation.
 
   // ================= Pay Debt After Selling Properties =================
   // This handler is now redundant as there's another one at line 1058
   // I will remove it to avoid confusion and ensure we use the centralized one.
 
-  // Kick player (only room creator, only before game starts)
+  // Kick player (only room host, only before game starts)
   socket.on("kick-player", ({ roomName, uid }) => {
     const room = rooms[roomName];
     if (!room) return;
     if (room.status !== "waiting") return;
-    
-    // Only the creator can kick
-    if (room.creatorUid !== socket.data?.uid) {
-      // Fallback: check if the kicker is the first player
-      const kickerPlayer = room.players.find(p => p.socketId === socket.id);
-      if (!kickerPlayer || (room.creatorUid && room.creatorUid !== kickerPlayer.uid)) return;
+
+    // M2a (M-1): host-only, with no socket-id fallback. The old fallback let a
+    // caller be authorized by whatever player happened to share a socket id.
+    if (!isRoomHost(socket.data.uid, room)) {
+      socket.emit("error", "Only the host can kick players");
+      return;
     }
 
     const targetPlayer = room.players.find(p => p.uid === uid);
     if (!targetPlayer) return;
+
+    // The host kicking themselves would leave the room hostless.
+    if (targetPlayer.uid === socket.data.uid) {
+      socket.emit("error", "The host cannot kick themselves");
+      return;
+    }
 
     room.players = room.players.filter((p) => p.uid !== uid);
 
@@ -1184,33 +1229,65 @@ io.on("connection", (socket) => {
   });
 
   // Delete room
+  // M2a (H-1): host-only. The previous condition was
+  //   room.creatorUid === uid || room.players.some(p => p.uid === uid)
+  // i.e. "owner OR any member", despite being named `isCreator` and documented as
+  // creator-only, so any ordinary member could destroy an active room.
   socket.on("delete-room", ({ roomName }) => {
+    const room = rooms[roomName];
+    if (!room) return;
+
+    if (!isRoomHost(socket.data.uid, room)) {
+      socket.emit("error", "Only the host can delete this room");
+      return;
+    }
+
     delete rooms[roomName];
     emitRooms();
   });
 
   // ================= Animation Complete Handler =================
-socket.on("animation-complete", ({ roomName, uid }) => {
-  if (!animatingPlayers[roomName]) {
-    animatingPlayers[roomName] = new Set();
-  }
-  animatingPlayers[roomName].delete(uid);
-  console.log(`✅ Animation complete for player ${uid} in ${roomName}`);
-});
+  // M2a (L-2): the animation flag is per authenticated player, not per payload
+  // uid, so a client cannot clear another player's animation state.
+  socket.on("animation-complete", ({ roomName, uid: claimedUid }) => {
+    const room = rooms[roomName];
+    if (!room) return;
+    const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid);
+    if (!auth.ok) return;
 
-// ================= Animation Start Handler =================
-socket.on("animation-start", ({ roomName, uid }) => {
-  if (!animatingPlayers[roomName]) {
-    animatingPlayers[roomName] = new Set();
-  }
-  animatingPlayers[roomName].add(uid);
-  console.log(`🎬 Animation started for player ${uid} in ${roomName}`);
-});
+    if (!animatingPlayers[roomName]) {
+      animatingPlayers[roomName] = new Set();
+    }
+    animatingPlayers[roomName].delete(auth.uid);
+    console.log(`✅ Animation complete for player ${auth.uid} in ${roomName}`);
+  });
+
+  // ================= Animation Start Handler =================
+  socket.on("animation-start", ({ roomName, uid: claimedUid }) => {
+    const room = rooms[roomName];
+    if (!room) return;
+    const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid);
+    if (!auth.ok) return;
+
+    if (!animatingPlayers[roomName]) {
+      animatingPlayers[roomName] = new Set();
+    }
+    animatingPlayers[roomName].add(auth.uid);
+    console.log(`🎬 Animation started for player ${auth.uid} in ${roomName}`);
+  });
 
 // ================= Pay Debt =================
-socket.on("pay-debt", ({ roomName, uid, ownerUid, amount, propertyIndex }) => {
+socket.on("pay-debt", ({ roomName, uid: claimedUid, ownerUid, amount, propertyIndex }) => {
   const room = rooms[roomName];
   if (!room || room.status !== "in-game") return;
+
+  // M2a: debt is paid from one's own wallet only.
+  const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid);
+  if (!auth.ok) {
+    if (auth.reason === "forbidden") socket.emit("error", "You can only act for your own player");
+    return;
+  }
+  const uid = auth.uid;
 
   const player = room.players.find((p) => p.uid === uid);
   const owner = room.players.find((p) => p.uid === ownerUid);
@@ -1256,15 +1333,32 @@ socket.on("pay-debt", ({ roomName, uid, ownerUid, amount, propertyIndex }) => {
 });
 
 // ================= Declare Bankruptcy =================
-socket.on("declare-bankruptcy", ({ roomName, uid, ownerUid, debtAmount }) => {
+socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, debtAmount }) => {
   const room = rooms[roomName];
   if (!room) return;
+
+  // M2a: only the owner may declare their own bankruptcy.
+  const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid);
+  if (!auth.ok) {
+    if (auth.reason === "forbidden") socket.emit("error", "You can only act for your own player");
+    return;
+  }
+  const uid = auth.uid;
+
+  // Guard carried over from the removed duplicate: bankruptcy is only meaningful
+  // while a game is running.
+  if (room.status !== "in-game") {
+    socket.emit("error", "Cannot declare bankruptcy - game not in progress");
+    return;
+  }
 
   const player = room.players.find((p) => p.uid === uid);
   const owner = room.players.find((p) => p.uid === ownerUid);
   if (!player) return;
 
-  const amountPaid = player.money;
+  // H-04: money split comes from a tested helper so the "paid twice" regression
+  // cannot come back unnoticed.
+  const { paidAmount: amountPaid, remainingDebt } = settleBankruptcy(player.money, debtAmount);
   player.money = 0;
   player.bankrupt = true;
   player.isActive = false;
@@ -1278,7 +1372,7 @@ socket.on("declare-bankruptcy", ({ roomName, uid, ownerUid, debtAmount }) => {
   broadcastToRoom(roomName, "player-bankrupt", {
     uid,
     name: player.name,
-    debtAmount,
+    debtAmount: remainingDebt,
     paidAmount: amountPaid,
     ownerUid,
     ownerName: owner?.name,
@@ -1290,58 +1384,34 @@ socket.on("declare-bankruptcy", ({ roomName, uid, ownerUid, debtAmount }) => {
   } else {
     // Pass turn
     const currentIndex = room.players.findIndex((p) => p.uid === uid);
-    let nextIndex = (currentIndex + 1) % room.players.length;
-    let loops = 0;
-    while ((room.players[nextIndex]?.surrendered || room.players[nextIndex]?.bankrupt) && loops < room.players.length) {
-      nextIndex = (nextIndex + 1) % room.players.length;
-      loops++;
+    const nextIndex = findNextTurnIndex(room.players, currentIndex);
+
+    if (nextIndex !== null) {
+      room.players = room.players.map((p, i) => ({
+        ...p,
+        isActive: i === nextIndex,
+      }));
+
+      // Emit explicit next-turn event for reliable turn synchronization
+      room.lastTurnTimestamp = Date.now();
+      broadcastToRoom(roomName, "next-turn", {
+        nextPlayerUid: room.players[nextIndex].uid,
+        nextPlayerIndex: nextIndex,
+        lastTurnTimestamp: room.lastTurnTimestamp,
+        turnDuration: room.players[nextIndex].disconnected ? 10 : 30,
+        serverTime: Date.now(),
+      });
     }
-
-    room.players = room.players.map((p, i) => ({
-      ...p,
-      isActive: i === nextIndex,
-    }));
-
-    // Emit explicit next-turn event for reliable turn synchronization
-    room.lastTurnTimestamp = Date.now();
-    broadcastToRoom(roomName, "next-turn", {
-      nextPlayerUid: room.players[nextIndex].uid,
-      nextPlayerIndex: nextIndex,
-      lastTurnTimestamp: room.lastTurnTimestamp,
-      turnDuration: room.players[nextIndex].disconnected ? 10 : 30,
-      serverTime: Date.now(),
-    });
 
     emitRooms();
   }
 });
 
-// ================= Jail Card Decision =================
-socket.on("jail-card-decision", ({ roomName, uid, useCard }) => {
-  const room = rooms[roomName];
-  if (!room) return;
-
-  const player = room.players.find((p) => p.uid === uid);
-  if (!player) return;
-
-  if (useCard) {
-    // Use get out of jail card
-    if (player.inventory.chanceCards.includes(7)) {
-      player.inventory.chanceCards = player.inventory.chanceCards.filter(id => id !== 7);
-    } else if (player.inventory.communityChestCards.includes(5)) {
-      player.inventory.communityChestCards = player.inventory.communityChestCards.filter(id => id !== 5);
-    }
-
-    broadcastToRoom(roomName, "jail-card-used", {
-      uid,
-      message: `${player.name} used a Get Out of Jail Free card!`,
-    });
-  } else {
-    // Go to jail
-    player.position = 10;
-    broadcastToRoom(roomName, "player-moved", { uid, position: 10, reason: "jail" });
-  }
-});
+// H-04: a second `jail-card-decision` registration used to live here. Both bodies ran,
+// so the card was consumed twice and two `jail-card-used` toasts were shown. Removed;
+// the surviving handler (below) is the one gated on `pendingJailDecision`, i.e. the one
+// that actually belongs to the jail prompt flow, and it is the body whose position
+// update already won (it ran last).
 
   socket.on("start-game", async ({ roomName, gameRules }) => {
     const room = rooms[roomName];
@@ -1350,6 +1420,29 @@ socket.on("jail-card-decision", ({ roomName, uid, useCard }) => {
       return;
     }
 
+    // M2a (H-2): host-only. Membership alone used to authorize starting a game,
+    // which let any member force-start (and choose `gameRules`) for everyone.
+    if (!isRoomHost(socket.data.uid, room)) {
+      socket.emit("error", "Only the host can start the game");
+      return;
+    }
+
+    // M4 (R-2): claim the room synchronously, before the first `await` below.
+    // Without this, two rapid `start-game` events both passed validation and both
+    // ran the entry-fee loop, charging every player twice. `room.status` is only
+    // set to "in-game" after the awaits, so it could not serve as the guard.
+    const claim = claimGameStart(roomName, room, startingGames);
+    if (!claim.ok) {
+      socket.emit(
+        "error",
+        claim.reason === "already-starting"
+          ? "The game is already starting"
+          : "The game has already started",
+      );
+      return;
+    }
+
+    try {
     // Apply game rules if provided (with server-side validation)
     if (gameRules) {
       // Sanitize gameRules to prevent exploits (e.g., negative coinsCost)
@@ -1397,32 +1490,53 @@ socket.on("jail-card-decision", ({ roomName, uid, useCard }) => {
 
     // Deduct coins from all players if entry fee is set
     if (coinsCost > 0) {
-      // Check balances first
+      // M4 (R-2): collect every balance first, then decide, then charge. The old
+      // loop charged as it went, so a short player found late left everybody
+      // before them already deducted. `planEntryFees` also treats an unreadable
+      // balance as "short", so coins are never deducted blind.
+      const balances: Record<string, number> = {};
       for (const p of room.players) {
-        if (!p.isBot) {
-          const economy = await fetchPlayerEconomy(p.uid);
-          if (economy.coins < coinsCost) {
-            socket.emit("error", `Player ${p.name} doesn't have enough coins (${coinsCost})!`);
-            return;
-          }
-        }
+        if (!p.isBot) balances[p.uid] = (await fetchPlayerEconomy(p.uid)).coins;
       }
-      // Deduct coins
+      const plan = planEntryFees(room.players, coinsCost, balances);
+      if (!plan.allAffordable) {
+        const shortNames = plan.short.map((s) => s.name).join(", ");
+        socket.emit("error", `Not enough coins (${coinsCost}) for: ${shortNames}`);
+        // The `finally` below releases the claim, so the room can still start
+        // once the short player's balance changes.
+        return;
+      }
+
+      // Deduct coins. `deductCoins` is a single atomic
+      // `UPDATE ... WHERE coins >= $1`, so one player cannot be charged twice.
       const { deductCoins } = await import('./src/services/dbService.js');
-      for (const p of room.players) {
-        if (!p.isBot) {
-          const originalBalance = (await fetchPlayerEconomy(p.uid)).coins;
-          await deductCoins(p.uid, coinsCost);
-          const newBalance = originalBalance - coinsCost;
-          // Emit dialog notification to each player individually
-          io.to(p.socketId || roomName).emit("coin-deduction-dialog", {
-            playerName: p.name,
-            originalBalance,
-            deductedAmount: coinsCost,
-            newBalance,
-            message: `💰 ${p.name} မှ မူလ ${originalBalance} coins မှ ${coinsCost} coins နှုတ်ယူခြင်း\nကျန်ရှိ ${newBalance} coins`,
-          });
+      for (const entry of plan.chargeable) {
+        const p = room.players.find((pl) => pl.uid === entry.uid);
+        const originalBalance = balances[entry.uid];
+        const ok = await deductCoins(entry.uid, coinsCost);
+        if (!ok) {
+          // A player was charged at validation time but the atomic update found
+          // an insufficient balance now (a concurrent spend) or the DB failed.
+          // Later players are NOT charged. Earlier players remain charged; see
+          // docs: no general refund API exists, so this is reported loudly and
+          // the game is not started.
+          console.error(
+            `\u274c M4 R-2: entry fee could not be deducted for ${entry.name} in ${roomName}. ` +
+              `Players already charged: ${plan.chargeable.slice(0, plan.chargeable.indexOf(entry)).map((c) => c.name).join(", ") || "none"}. ` +
+              `Manual refund may be required.`,
+          );
+          socket.emit("error", "Could not collect the entry fee. The game was not started.");
+          return;
         }
+        const newBalance = originalBalance - coinsCost;
+        // Emit dialog notification to each player individually
+        io.to(p?.socketId || roomName).emit("coin-deduction-dialog", {
+          playerName: entry.name,
+          originalBalance,
+          deductedAmount: coinsCost,
+          newBalance,
+          message: `💰 ${entry.name} မှ မူလ ${originalBalance} coins မှ ${coinsCost} coins နှုတ်ယူခြင်း\nကျန်ရှိ ${newBalance} coins`,
+        });
       }
       broadcastToRoom(roomName, "coins-deducted", { amount: coinsCost });
     }
@@ -1483,12 +1597,39 @@ socket.on("jail-card-decision", ({ roomName, uid, useCard }) => {
     io.to(roomName).emit("update-rooms", rooms);
     console.log(`\ud83c\udfae Game started in ${roomName} with ${room.players.length} players (Starting money: ${startingMoney}, Entry fee: ${coinsCost})`);
     console.log(`\ud83c\udfc6 Player wins loaded:`, room.players.map(p => `${p.name}: ${p.wins}`).join(', '));
+    } finally {
+      // M4 (R-2): always release the claim. A `return` on an insufficient
+      // balance or a failed deduction must not leave the room permanently
+      // "starting". Once the room is `in-game` the status check in
+      // `claimGameStart` refuses further starts, so releasing here is safe.
+      releaseGameStart(roomName, startingGames);
+    }
   });
 
   // ================= Player Move (Dice Roll) =================
-  socket.on("player-move", ({ roomName, uid }) => {
+  socket.on("player-move", ({ roomName, uid: claimedUid }) => {
     const room = rooms[roomName];
     if (!room) return;
+
+    // M2a: the payload uid is checked against the authenticated socket; a
+    // client may only roll for its own player.
+    const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid);
+    if (!auth.ok) {
+      if (auth.reason === "forbidden") socket.emit("error", "You can only act for your own player");
+      return;
+    }
+    const uid = auth.uid;
+
+    // M4 (R-1): identity alone is not enough - it must be this player's turn.
+    // `isActive` is read from the room's server-side player list; the payload's
+    // uid was already rejected above, so it cannot influence this decision.
+    // Runs before the dice roll so a rejected move emits nothing and changes no
+    // state. Mirrors the guard `playBotTurn` already applies.
+    const turn = verifyActiveTurn(uid, room.players);
+    if (!turn.ok) {
+      if (turn.reason === "not-active") socket.emit("error", "It is not your turn");
+      return;
+    }
 
     const dice = Math.floor(Math.random() * 6) + 1;
     // const dice = 2;
@@ -1755,9 +1896,19 @@ socket.on("jail-card-decision", ({ roomName, uid, useCard }) => {
   });
 
   // ၁။ Socket Listeners တွေကို အပြင်မှာ တစ်ခါပဲ ထားပါ
-  socket.on("show-card-effect", ({ roomName, uid }) => {
+  // M2a (H-3): drawing from a deck is a state-changing action, so the drawer must
+  // own the player. `uid` used to come from the payload, letting anyone draw cards
+  // (and consume deck entries) for another player.
+  socket.on("show-card-effect", ({ roomName, uid: claimedUid }) => {
     const room = rooms[roomName];
-    if (room.name !== roomName) return;
+    if (!room) return;
+
+    const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid);
+    if (!auth.ok) {
+      if (auth.reason === "forbidden") socket.emit("error", "You can only draw cards for your own player");
+      return;
+    }
+    const uid = auth.uid;
 
     const player = room.players.find((p) => p.uid === uid);
 
@@ -1788,9 +1939,19 @@ socket.on("jail-card-decision", ({ roomName, uid, useCard }) => {
   });
 
   // client ဘက်က chance နဲ့ community card ကိုရရှိကြောင်း စောင့်ကြည့်ပြီးမှ applyCardEffect ကိုလုပ်မယ်
-  socket.on("confirm-card-effect", ({ roomName, uid, deckType, cardId }) => {
+  socket.on("confirm-card-effect", ({ roomName, uid: claimedUid, deckType, cardId }) => {
+    // M2a: a card effect may only be applied to the caller's own player.
+    const roomBefore = rooms[roomName];
+    if (!roomBefore) return;
+    const auth = authorizePlayerAction(socket.data.uid, roomBefore.players, claimedUid);
+    if (!auth.ok) {
+      if (auth.reason === "forbidden") socket.emit("error", "You can only act for your own player");
+      return;
+    }
+    const uid = auth.uid;
+
     console.log(`🎴 confirm-card-effect received: ${deckType} card ${cardId} for uid ${uid}`);
-    
+
     applyCardEffect(roomName, uid, deckType, cardId);
 
     const room = rooms[roomName];
@@ -1848,9 +2009,17 @@ socket.on("jail-card-decision", ({ roomName, uid, useCard }) => {
   });
 
   // ================= Buy Property =================
-  socket.on("buy-property", ({ roomName, uid, propertyIndex, price }) => {
+  socket.on("buy-property", ({ roomName, uid: claimedUid, propertyIndex, price }) => {
     const room = rooms[roomName];
     if (!room) return;
+
+    // M2a: buyer identity comes from the socket, never from the payload.
+    const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid);
+    if (!auth.ok) {
+      if (auth.reason === "forbidden") socket.emit("error", "You can only act for your own player");
+      return;
+    }
+    const uid = auth.uid;
 
     // Initialize pending purchases for this room if not exists
     if (!pendingPurchases[roomName]) {
@@ -1952,9 +2121,17 @@ socket.on("jail-card-decision", ({ roomName, uid, useCard }) => {
   });
 
   // ================= Build Hotel =================
-  socket.on("build-hotel", ({ roomName, uid, propertyIndex, cost }) => {
+  socket.on("build-hotel", ({ roomName, uid: claimedUid, propertyIndex, cost }) => {
     const room = rooms[roomName];
     if (!room) return;
+
+    // M2a: only the owner may build for their own player.
+    const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid);
+    if (!auth.ok) {
+      if (auth.reason === "forbidden") socket.emit("error", "You can only act for your own player");
+      return;
+    }
+    const uid = auth.uid;
 
     const player = room.players.find((p) => p.uid === uid);
     if (!player) return;
@@ -2012,9 +2189,17 @@ socket.on("jail-card-decision", ({ roomName, uid, useCard }) => {
   });
 
   // ================= Build House =================
-  socket.on("build-house", ({ roomName, uid, propertyIndex, cost }) => {
+  socket.on("build-house", ({ roomName, uid: claimedUid, propertyIndex, cost }) => {
     const room = rooms[roomName];
     if (!room) return;
+
+    // M2a: only the owner may build for their own player.
+    const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid);
+    if (!auth.ok) {
+      if (auth.reason === "forbidden") socket.emit("error", "You can only act for your own player");
+      return;
+    }
+    const uid = auth.uid;
 
     const player = room.players.find((p) => p.uid === uid);
     if (!player) return;
@@ -2079,9 +2264,51 @@ socket.on("jail-card-decision", ({ roomName, uid, useCard }) => {
 
   // ================= AUCTION SYSTEM =================
   // Start auction when player declines to buy property
+  // M2a (H-4): an auction is started by a player who is (a) authenticated,
+  // (b) actually in this room and (c) trying to auction a real board cell.
+  // Previously this handler had no checks at all: any connected socket could
+  // start an auction in any room.
   socket.on("start-auction", ({ roomName, propertyIndex, startingPrice }) => {
     const room = rooms[roomName];
     if (!room) return;
+    if (room.status !== "in-game") {
+      socket.emit("error", "Auctions are only available during a game");
+      return;
+    }
+
+    // Membership: the auctioneer must own a player in this room.
+    const auth = authorizePlayerAction(socket.data.uid, room.players, undefined);
+    if (!auth.ok) {
+      socket.emit("error", "You are not a player in this room");
+      return;
+    }
+
+    // A surrendered or bankrupt player has no authority to run an auction.
+    const auctioneer = room.players.find((p) => p.uid === auth.uid);
+    if (!auctioneer || auctioneer.surrendered || auctioneer.bankrupt) {
+      socket.emit("error", "You cannot start an auction right now");
+      return;
+    }
+
+    // The property index must be a real, auctionable board cell. `propertyRentData`
+    // is the same source the rest of the game uses to price properties.
+    if (
+      typeof propertyIndex !== "number" ||
+      !Number.isInteger(propertyIndex) ||
+      propertyIndex < 0 ||
+      !Object.prototype.hasOwnProperty.call(propertyRentData, propertyIndex)
+    ) {
+      socket.emit("error", "Invalid property for auction");
+      return;
+    }
+
+    // Starting price must be a sane positive number, not client-chosen nonsense.
+    const price = Number(startingPrice);
+    if (!Number.isFinite(price) || price < 1 || price > 100000) {
+      socket.emit("error", "Invalid starting price");
+      return;
+    }
+    startingPrice = Math.floor(price);
 
     // Check if auction already active
     if (activeAuctions[roomName]?.active) {
@@ -2092,13 +2319,14 @@ socket.on("jail-card-decision", ({ roomName, uid, useCard }) => {
     const cell = propertyRentData[propertyIndex];
     const propertyName = cell ? `Property ${propertyIndex}` : `Property ${propertyIndex}`;
 
-    // Initialize auction
+    // Initialize auction. `startedBy` records who may end it early.
     activeAuctions[roomName] = {
       propertyIndex,
       currentBid: startingPrice || 10,
       highestBidder: null,
       bids: [],
       active: true,
+      startedBy: auth.uid,
       endTime: Date.now() + 30000, // 30 seconds auction
     };
 
@@ -2124,7 +2352,7 @@ socket.on("jail-card-decision", ({ roomName, uid, useCard }) => {
   });
 
   // Place bid in auction
-  socket.on("place-bid", ({ roomName, uid, bidAmount }) => {
+  socket.on("place-bid", ({ roomName, uid: claimedUid, bidAmount }) => {
     const room = rooms[roomName];
     if (!room) return;
 
@@ -2134,7 +2362,14 @@ socket.on("jail-card-decision", ({ roomName, uid, useCard }) => {
       return;
     }
 
-    const player = room.players.find((p) => p.uid === uid);
+    // M2a: bids are placed by the bidder's own authenticated identity.
+    const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid);
+    if (!auth.ok) {
+      if (auth.reason === "forbidden") socket.emit("error", "You can only act for your own player");
+      return;
+    }
+
+    const player = room.players.find((p) => p.uid === auth.uid);
     if (!player) return;
 
     // Validate bid
@@ -2150,14 +2385,14 @@ socket.on("jail-card-decision", ({ roomName, uid, useCard }) => {
 
     // Update auction
     auction.currentBid = bidAmount;
-    auction.highestBidder = uid;
-    auction.bids.push({ uid, name: player.name, amount: bidAmount });
+    auction.highestBidder = auth.uid;
+    auction.bids.push({ uid: auth.uid, name: player.name, amount: bidAmount });
 
     console.log(`💰 ${player.name} placed bid of $${bidAmount} in ${roomName}`);
 
     // Broadcast bid to all players
     io.to(roomName).emit("bid-placed", {
-      uid,
+      uid: auth.uid,
       bidAmount,
       propertyIndex: auction.propertyIndex,
       message: `${player.name} bid $${bidAmount}`,
@@ -2205,18 +2440,42 @@ socket.on("jail-card-decision", ({ roomName, uid, useCard }) => {
   };
 
   // End auction manually or by timeout
+  // M2a (H-4): only the host may end someone else's auction early. The
+  // auctioneer is allowed too, so a player can still close their own auction.
   socket.on("end-auction", ({ roomName }) => {
     const room = rooms[roomName];
     if (!room) return;
+
+    const auction = activeAuctions[roomName];
+    if (!auction?.active) {
+      socket.emit("error", "No active auction");
+      return;
+    }
+
+    const uid = socket.data.uid;
+    const isHost = isRoomHost(uid, room);
+    const isAuctioneer = typeof auction.startedBy === "string" && auction.startedBy === uid;
+    if (!isHost && !isAuctioneer) {
+      socket.emit("error", "Only the host can end this auction");
+      return;
+    }
+
     endAuctionInternal(roomName, room);
   });
 
   // ================= Sell Property to Bank =================
-  socket.on("sell-property-to-bank", ({ roomName, uid, propertyIndex }) => {
+  socket.on("sell-property-to-bank", ({ roomName, uid: claimedUid, propertyIndex }) => {
     const room = rooms[roomName];
     if (!room) return;
 
-    const player = room.players.find((p) => p.uid === uid);
+    // M2a: only the owner may sell their own property.
+    const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid);
+    if (!auth.ok) {
+      if (auth.reason === "forbidden") socket.emit("error", "You can only act for your own player");
+      return;
+    }
+
+    const player = room.players.find((p) => p.uid === auth.uid);
     if (!player) return;
 
     // Check if player owns the property
@@ -2252,7 +2511,7 @@ socket.on("jail-card-decision", ({ roomName, uid, useCard }) => {
 
     // Broadcast to all players
     io.to(roomName).emit("property-sold-to-bank", {
-      uid,
+      uid: auth.uid,
       propertyIndex,
       sellPrice,
       playerName: player.name,
@@ -2262,9 +2521,17 @@ socket.on("jail-card-decision", ({ roomName, uid, useCard }) => {
   });
 
   // ================= Handle Jail Card Decision =================
-  socket.on("jail-card-decision", ({ roomName, uid, useCard }) => {
+  socket.on("jail-card-decision", ({ roomName, uid: claimedUid, useCard }) => {
     const room = rooms[roomName];
     if (!room) return;
+
+    // M2a: the card belongs to one player; only that player may spend it.
+    const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid);
+    if (!auth.ok) {
+      if (auth.reason === "forbidden") socket.emit("error", "You can only act for your own player");
+      return;
+    }
+    const uid = auth.uid;
 
     const player = room.players.find((p) => p.uid === uid);
     if (!player || !player.pendingJailDecision) return;
@@ -2348,11 +2615,18 @@ socket.on("jail-card-decision", ({ roomName, uid, useCard }) => {
   });
 
 // ================= Set Player Color =================
-  socket.on("set-player-color", ({ roomName, uid, color }) => {
+  socket.on("set-player-color", ({ roomName, uid: claimedUid, color }) => {
     const room = rooms[roomName];
     if (!room) return;
 
-    const player = room.players.find((p) => p.uid === uid);
+    // M2a: a player may only recolour their own token.
+    const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid);
+    if (!auth.ok) {
+      if (auth.reason === "forbidden") socket.emit("error", "You can only act for your own player");
+      return;
+    }
+
+    const player = room.players.find((p) => p.uid === auth.uid);
     if (!player) return;
 
     // Store color on server
@@ -2360,25 +2634,29 @@ socket.on("jail-card-decision", ({ roomName, uid, useCard }) => {
     console.log(`🎨 Player ${player.name} color set to ${color}`);
 
     // Broadcast to ALL players in the room (including sender)
-    io.to(roomName).emit("player-color-updated", { uid, color });
+    io.to(roomName).emit("player-color-updated", { uid: auth.uid, color });
 
     // Also update room state
     io.to(roomName).emit("update-rooms", rooms);
   });
 
   // ================= Chat Messages =================
-  socket.on("send-chat-message", ({ roomName, uid, name, message }) => {
+  // M2a: `uid` and `name` used to be taken from the payload, so anyone could
+  // post a message as another player. Both now come from the verified socket.
+  socket.on("send-chat-message", ({ roomName, message }) => {
     const room = rooms[roomName];
     if (!room) return;
 
+    const sender = room.players.find((p) => p.uid === socket.data.uid);
+    if (!sender) return;
+
     // Broadcast message to all players in the room
     const chatMessage = {
-      uid,
-      name,
+      uid: sender.uid,
+      name: sender.name,
       message,
       timestamp: Date.now(),
     };
-
     console.log(`💬 Chat in ${roomName}: ${name} says "${message}"`);
     
     // Emit to all clients in the room (including sender)
@@ -2392,7 +2670,14 @@ socket.on("jail-card-decision", ({ roomName, uid, useCard }) => {
     const room = rooms[roomName];
     if (!room) return;
 
-    const fromPlayer = room.players.find((p) => p.uid === fromUid);
+    // M2a: offers can only originate from the sender's own player.
+    const auth = authorizePlayerAction(socket.data.uid, room.players, fromUid);
+    if (!auth.ok) {
+      if (auth.reason === "forbidden") socket.emit("error", "You can only trade your own assets");
+      return;
+    }
+
+    const fromPlayer = room.players.find((p) => p.uid === auth.uid);
     const toPlayer = room.players.find((p) => p.uid === toUid);
     if (!fromPlayer || !toPlayer) return;
 
@@ -2413,6 +2698,14 @@ socket.on("jail-card-decision", ({ roomName, uid, useCard }) => {
   socket.on("accept-trade", ({ roomName, tradeId, fromUid, toUid, offer, request }) => {
     const room = rooms[roomName];
     if (!room) return;
+
+    // M2a: only the receiving party may accept, and the confirmed trade must be
+    // the one this socket was actually offered.
+    const auth = authorizePlayerAction(socket.data.uid, room.players, toUid);
+    if (!auth.ok) {
+      if (auth.reason === "forbidden") socket.emit("error", "You can only accept trades addressed to you");
+      return;
+    }
 
     const fromPlayer = room.players.find((p) => p.uid === fromUid);
     const toPlayer = room.players.find((p) => p.uid === toUid);
@@ -2473,29 +2766,38 @@ socket.on("jail-card-decision", ({ roomName, uid, useCard }) => {
   });
 
   // ================= Update Player Cosmetics =================
-  socket.on("update-cosmetics", async ({ roomName, uid, equippedItems }) => {
+  socket.on("update-cosmetics", async ({ roomName, uid: claimedUid, equippedItems }) => {
     const room = rooms[roomName];
     if (!room) return;
 
-    const player = room.players.find((p) => p.uid === uid);
-    if (player) {
-      if (equippedItems) {
-        // 1. Update immediately with data from client for instant sync
-        player.equippedItems = equippedItems;
-        console.log(`✨ Player ${player.name} updated their cosmetics INSTANTLY mid-game!`);
-      } else {
-        // 2. Fallback to background fetch if client didn't provide data
-        const economyAndCosmetics = await fetchPlayerEconomy(uid); 
-        player.equippedItems = {
-          dice_skin: economyAndCosmetics.dice_skin,
-          board_theme: economyAndCosmetics.board_theme,
-          avatar: economyAndCosmetics.avatar,
-        };
-        console.log(`✨ Player ${player.name} updated their cosmetics via background fetch mid-game!`);
-      }
-      
-      io.to(roomName).emit("update-rooms", rooms);
+    // M2a: cosmetics belong to one account; only that account may change them.
+    const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid);
+    if (!auth.ok) {
+      if (auth.reason === "forbidden") socket.emit("error", "You can only act for your own player");
+      return;
     }
+
+    const outcome = await resolveCosmeticsUpdate({
+      auth,
+      players: room.players,
+      equippedItems,
+      fetchPlayerEconomy,
+    });
+
+    if (!outcome.ok) {
+      if (outcome.reason === "invalid") {
+        socket.emit("error", "Invalid cosmetics update");
+      }
+      return;
+    }
+
+    if (outcome.updated) {
+      console.log(`✨ Player ${outcome.player?.name} updated their cosmetics mid-game!`);
+    } else {
+      console.log(`✨ Player ${outcome.player?.name} updated their cosmetics via background fetch mid-game!`);
+    }
+
+    io.to(roomName).emit("update-rooms", rooms);
   });
 
   registerTradeHandlers(socket);
@@ -2503,11 +2805,19 @@ socket.on("jail-card-decision", ({ roomName, uid, useCard }) => {
   // ================= VOICE FEATURES =================
 
 // Voice channel join
-socket.on("voice-join", ({ roomName, uid, name }: { roomName: string; uid: string; name: string }) => {
+// M2a: `uid` and `name` are taken from the authenticated socket, so a caller
+// cannot join the voice channel as another player.
+socket.on("voice-join", ({ roomName }: { roomName: string }) => {
+  const voiceRoom = rooms[roomName];
+  if (!voiceRoom) return;
+  const self = voiceRoom.players.find((p) => p.uid === socket.data.uid);
+  if (!self) return;
+  const uid = self.uid;
+  const name = self.name;
+
   if (!voiceChannels[roomName]) {
     voiceChannels[roomName] = new Set();
-  }
-  
+  }  
   // Get existing participants BEFORE adding the new one
   const existingParticipants: Array<{ uid: string; name: string; socketId: string }> = [];
   const room = rooms[roomName];
@@ -2552,6 +2862,10 @@ socket.on("voice-join", ({ roomName, uid, name }: { roomName: string; uid: strin
 });
 
 // WebRTC signaling
+// M2a (M-4): the sender identity is the authenticated socket, never
+// `signal.fromUid`. Forwarding a payload-supplied `fromUid` let any client relay
+// signaling that appeared to come from another player (caller-ID spoofing, and
+// a route for injecting an offer/answer into someone else's peer connection).
 socket.on("voice-signal", ({
   roomName,
   targetUid,
@@ -2559,23 +2873,42 @@ socket.on("voice-signal", ({
 }: {
   roomName: string;
   targetUid: string;
-  signal: { type: "offer" | "answer" | "ice-candidate"; data: any; fromUid: string };
+  signal: { type: "offer" | "answer" | "ice-candidate"; data: any; fromUid?: string };
 }) => {
   const room = rooms[roomName];
   if (!room) return;
-  
+
+  // The sender must be a real player in this room.
+  const sender = room.players.find((p) => p.uid === socket.data.uid);
+  if (!sender) return;
+
+  // A client may not relay signaling on behalf of another player.
+  if (signal?.fromUid !== undefined && signal.fromUid !== sender.uid) {
+    socket.emit("error", "You can only send your own voice signals");
+    return;
+  }
+
+  // The recipient must also be a real, connected player in the same room.
   const targetPlayer = room.players.find((p) => p.uid === targetUid);
-  if (!targetPlayer) return;
-  
+  if (!targetPlayer || !targetPlayer.socketId || targetPlayer.socketId === "bot") return;
+  if (targetPlayer.uid === sender.uid) return;
+
+  const VALID_SIGNAL_TYPES = ["offer", "answer", "ice-candidate"];
+  if (!signal || typeof signal !== "object" || !VALID_SIGNAL_TYPES.includes(signal.type)) return;
+
   io.to(targetPlayer.socketId).emit("voice-signal", {
-    fromUid: signal.fromUid,
+    fromUid: sender.uid,
     type: signal.type,
     data: signal.data
   });
 });
 
 // Voice leave
-socket.on("voice-leave", ({ roomName, uid, name }: { roomName: string; uid: string; name: string }) => {
+// M2a: identity from the socket, so a caller cannot remove someone else from voice.
+socket.on("voice-leave", ({ roomName }: { roomName: string }) => {
+  const uid = socket.data.uid;
+  if (!uid) return;
+  const name = rooms[roomName]?.players.find((p) => p.uid === uid)?.name ?? "";
   if (voiceChannels[roomName]) {
     voiceChannels[roomName].delete(uid);
     socket.leave(`voice-${roomName}`);
@@ -2595,33 +2928,61 @@ socket.on("voice-leave", ({ roomName, uid, name }: { roomName: string; uid: stri
 });
 
 // Mute status
-socket.on("voice-mute", ({ roomName, uid, muted }: { roomName: string; uid: string; muted: boolean }) => {
+// M2a: a client may only mute itself.
+socket.on("voice-mute", ({ roomName, muted }: { roomName: string; muted: boolean }) => {
+  const uid = socket.data.uid;
+  if (!uid) return;
   socket.to(`voice-${roomName}`).emit("voice-mute", { uid, muted });
 });
 
 // Voice message handling
-socket.on("voice-message-start", ({ roomName, messageId, uid, name, duration }: any) => {
-  voiceMessageChunks[messageId] = { chunks: [], timestamp: Date.now() };
+// M2a: the recording is attributed to the authenticated sender, and each message
+// is bound to the socket+user that started it (M-6). Without that binding any
+// connected client could push chunks into somebody else's in-flight recording.
+socket.on("voice-message-start", ({ roomName, messageId, duration }: any) => {
+  const self = rooms[roomName]?.players.find((p) => p.uid === socket.data.uid);
+  if (!self) return;
+  if (typeof messageId !== "string" || messageId.length === 0) return;
+
+  // A message id may only be started once, and never by overwriting someone
+  // else's in-flight message.
+  if (voiceMessageChunks[messageId]) return;
+
+  const uid = self.uid;
+  const name = self.name;
+  voiceMessageChunks[messageId] = {
+    chunks: [],
+    timestamp: Date.now(),
+    // Ownership: who may append chunks, and where the audio is published.
+    ownerUid: uid,
+    ownerSocketId: socket.id,
+    roomName,
+  };
   socket.to(roomName).emit("voice-message-recording", { uid, name });
 });
 
 socket.on("voice-message-chunk", ({ messageId, chunk, isLast }: any) => {
-  if (!voiceMessageChunks[messageId]) return;
-  voiceMessageChunks[messageId].chunks.push(Buffer.from(chunk));
-  
+  const message = voiceMessageChunks[messageId];
+  if (!message) return;
+
+  // Only the socket that started the message may append to it.
+  if (message.ownerSocketId !== socket.id || message.ownerUid !== socket.data.uid) {
+    socket.emit("error", "You cannot add audio to another player's voice message");
+    return;
+  }
+
+  message.chunks.push(Buffer.from(chunk));
+
   if (isLast) {
-    const fullBuffer = Buffer.concat(voiceMessageChunks[messageId].chunks);
+    const fullBuffer = Buffer.concat(message.chunks);
+    const roomName = message.roomName;
+    const senderUid = message.ownerUid;
     delete voiceMessageChunks[messageId];
-    
-    // Find room
-    const roomName = Object.keys(rooms).find((r) =>
-      rooms[r].players.some((p) => p.socketId === socket.id)
-    );
-    
-    if (roomName) {
+
+    if (roomName && rooms[roomName]) {
       io.to(roomName).emit("voice-message", {
         messageId,
-        senderUid: rooms[roomName].players.find((p) => p.socketId === socket.id)?.uid,
+        senderUid,
         audioData: fullBuffer.toString("base64"),
         timestamp: Date.now()
       });
@@ -2630,10 +2991,12 @@ socket.on("voice-message-chunk", ({ messageId, chunk, isLast }: any) => {
 });
 
   // ================= ADMIN GAME MASTER CONSOLE =================
-  const ADMIN_KEY = process.env.ADMIN_KEY || "myanmarpoly-admin-2026";
+  // M2a: the shared admin key and its hardcoded fallback are gone. Authorization
+  // is `users.role = 'admin'`, re-read from the database on every operation.
+  // The per-socket rate limiter (M1) still applies to push notifications.
 
-  socket.on("admin-set-money", ({ adminKey, roomName, uid, money }) => {
-    if (adminKey !== ADMIN_KEY) { socket.emit("admin-error", "Invalid admin key"); return; }
+  socket.on("admin-set-money", async ({ roomName, uid, money }) => {
+    if (!(await isAdminUser(socket.data.uid))) { socket.emit("admin-error", "Not authorized"); return; }
     const room = rooms[roomName];
     if (!room) { socket.emit("admin-error", `Room "${roomName}" not found`); return; }
     const player = room.players.find(p => p.uid === uid);
@@ -2645,8 +3008,8 @@ socket.on("voice-message-chunk", ({ messageId, chunk, isLast }: any) => {
     socket.emit("admin-success", `Set ${player.name}'s money to Ks ${money}`);
   });
 
-  socket.on("admin-set-position", ({ adminKey, roomName, uid, position }) => {
-    if (adminKey !== ADMIN_KEY) { socket.emit("admin-error", "Invalid admin key"); return; }
+  socket.on("admin-set-position", async ({ roomName, uid, position }) => {
+    if (!(await isAdminUser(socket.data.uid))) { socket.emit("admin-error", "Not authorized"); return; }
     const room = rooms[roomName];
     if (!room) { socket.emit("admin-error", `Room "${roomName}" not found`); return; }
     const player = room.players.find(p => p.uid === uid);
@@ -2665,8 +3028,8 @@ socket.on("voice-message-chunk", ({ messageId, chunk, isLast }: any) => {
     socket.emit("admin-success", `Moved ${player.name} to position ${position}`);
   });
 
-  socket.on("admin-give-properties", ({ adminKey, roomName, uid, properties }) => {
-    if (adminKey !== ADMIN_KEY) { socket.emit("admin-error", "Invalid admin key"); return; }
+  socket.on("admin-give-properties", async ({ roomName, uid, properties }) => {
+    if (!(await isAdminUser(socket.data.uid))) { socket.emit("admin-error", "Not authorized"); return; }
     const room = rooms[roomName];
     if (!room) { socket.emit("admin-error", `Room "${roomName}" not found`); return; }
     const player = room.players.find(p => p.uid === uid);
@@ -2687,8 +3050,8 @@ socket.on("voice-message-chunk", ({ messageId, chunk, isLast }: any) => {
     socket.emit("admin-success", `Gave ${player.name} ${newProps.length} properties`);
   });
 
-  socket.on("admin-set-buildings", ({ adminKey, roomName, propertyIndex, level }) => {
-    if (adminKey !== ADMIN_KEY) { socket.emit("admin-error", "Invalid admin key"); return; }
+  socket.on("admin-set-buildings", async ({ roomName, propertyIndex, level }) => {
+    if (!(await isAdminUser(socket.data.uid))) { socket.emit("admin-error", "Not authorized"); return; }
     const room = rooms[roomName];
     if (!room) { socket.emit("admin-error", `Room "${roomName}" not found`); return; }
     if (!propertyBuildings[roomName]) propertyBuildings[roomName] = {};
@@ -2705,8 +3068,8 @@ socket.on("voice-message-chunk", ({ messageId, chunk, isLast }: any) => {
     socket.emit("admin-success", `Set property ${propertyIndex} to ${levelText}`);
   });
 
-  socket.on("admin-get-state", ({ adminKey, roomName }) => {
-    if (adminKey !== ADMIN_KEY) { socket.emit("admin-error", "Invalid admin key"); return; }
+  socket.on("admin-get-state", async ({ roomName }) => {
+    if (!(await isAdminUser(socket.data.uid))) { socket.emit("admin-error", "Not authorized"); return; }
     const room = rooms[roomName];
     if (!room) { socket.emit("admin-error", `Room "${roomName}" not found`); return; }
     // Deduplicate players by uid
@@ -2738,17 +3101,25 @@ socket.on("voice-message-chunk", ({ messageId, chunk, isLast }: any) => {
   // ================= Friends System (Real-time, Push Model) =================
   
   // Register user as online + notify their friends
-  socket.on("friend-register", ({ userId, friendIds }) => {
-    if (!userId) return;
-    const safeFriendIds = Array.isArray(friendIds) ? friendIds : [];
-    onlineUsers.set(userId, { socketId: socket.id, friendIds: safeFriendIds });
-    console.log(`👤 User ${userId} registered online (socket: ${socket.id}, friends: ${safeFriendIds.length})`);
+  // M2a: identity comes from the authenticated socket. The payload's `userId`
+  // is ignored entirely, so a client cannot register as somebody else.
+  socket.on("friend-register", ({ friendIds } = {} as any) => {
+    const uid = socket.data.uid;
+    if (!uid) return;
+    const safeFriendIds = Array.isArray(friendIds) ? friendIds.filter((f: unknown) => typeof f === "string") : [];
+    const justCameOnline = registerOnlineSocket(uid, socket.id, safeFriendIds);
+    console.log(`👤 User ${uid} registered online (socket: ${socket.id}, friends: ${safeFriendIds.length})`);
 
-    // Notify this user's friends that they came online
-    for (const fid of safeFriendIds) {
-      const friendData = onlineUsers.get(fid);
-      if (friendData) {
-        io.to(friendData.socketId).emit("friend-status-changed", { userId, online: true });
+    // Notify this user's friends that they came online. Skipped when the user
+    // was already online on another device, so friends see no flip-flop.
+    if (justCameOnline) {
+      for (const fid of safeFriendIds) {
+        const friendData = onlineUsers.get(fid);
+        if (friendData) {
+          for (const sid of friendData.socketIds) {
+            io.to(sid).emit("friend-status-changed", { userId: uid, online: true });
+          }
+        }
       }
     }
 
@@ -2761,98 +3132,198 @@ socket.on("voice-message-chunk", ({ messageId, chunk, isLast }: any) => {
   });
 
   // Update friend list (e.g., after accepting a new friend)
-  socket.on("friend-update-list", ({ userId, friendIds }) => {
-    if (!userId) return;
-    const existing = onlineUsers.get(userId);
+  socket.on("friend-update-list", ({ friendIds } = {} as any) => {
+    const uid = socket.data.uid;
+    if (!uid) return;
+    const existing = onlineUsers.get(uid);
     if (existing) {
-      existing.friendIds = Array.isArray(friendIds) ? friendIds : [];
+      existing.friendIds = Array.isArray(friendIds) ? friendIds.filter((f: unknown) => typeof f === "string") : [];
     }
   });
 
   // Get online status of specific user IDs (kept as fallback)
-  socket.on("friend-get-online", ({ userIds }, callback) => {
-    if (!Array.isArray(userIds)) return;
+  // M2a (L-1): presence is only disclosed for accepted friends. Previously any
+  // authenticated socket could probe arbitrary ids and enumerate who is online.
+  socket.on("friend-get-online", async ({ userIds }, callback) => {
+    const uid = socket.data.uid;
+    if (!uid || !Array.isArray(userIds)) return;
+
     const statuses: Record<string, boolean> = {};
-    for (const uid of userIds) {
-      statuses[uid] = onlineUsers.has(uid);
+    for (const target of userIds) {
+      if (typeof target !== "string" || target.length === 0) continue;
+      // Never disclose anything about a non-friend: the key is simply omitted.
+      if (await areFriends(uid, target)) {
+        statuses[target] = onlineUsers.has(target);
+      }
     }
     if (typeof callback === 'function') callback(statuses);
   });
 
   // Relay a chat message to a friend in real-time + push unread delta
-  socket.on("friend-send-message", ({ toUserId, message, fromUserId }) => {
-    if (!toUserId || !message) return;
+  // M2a: `fromUserId` in the payload identified the sender; it is now taken
+  // from the authenticated socket, so nobody can send a message "as" another user.
+  socket.on("friend-send-message", ({ toUserId, message }) => {
+    const fromUserId = socket.data.uid;
+    if (!fromUserId || !toUserId || !message) return;
     const targetData = onlineUsers.get(toUserId);
     if (targetData) {
-      io.to(targetData.socketId).emit("friend-new-message", message);
-      // Push unread count increment (so client doesn't need to fetch)
-      io.to(targetData.socketId).emit("friend-unread-update", { fromUserId, delta: 1 });
+      for (const sid of targetData.socketIds) {
+        io.to(sid).emit("friend-new-message", message);
+        // Push unread count increment (so client doesn't need to fetch)
+        io.to(sid).emit("friend-unread-update", { fromUserId, delta: 1 });
+      }
     }
   });
 
   // Notify friend of a new friend request
-  socket.on("friend-send-request", ({ toUserId, fromUsername }) => {
-    if (!toUserId) return;
+  // M2a (M-3): `fromUsername` came from the payload, so any authenticated user
+  // could push a notification carrying a forged display name into another
+  // player's UI. The name is now resolved from the sender's verified uid and is
+  // never taken from the client.
+  socket.on("friend-send-request", async ({ toUserId }) => {
+    const fromUserId = socket.data.uid;
+    if (!fromUserId || typeof toUserId !== "string" || !toUserId) return;
+
+    const fromUsername = await getUsernameByUid(fromUserId);
+    if (!fromUsername) return;
+
     const targetData = onlineUsers.get(toUserId);
     if (targetData) {
-      io.to(targetData.socketId).emit("friend-request-received", { fromUsername });
+      for (const sid of targetData.socketIds) {
+        io.to(sid).emit("friend-request-received", { fromUsername, fromUserId });
+      }
     }
   });
 
   // Notify friend that request was accepted
-  socket.on("friend-accept-notify", ({ toUserId, fromUsername }) => {
-    if (!toUserId) return;
+  socket.on("friend-accept-notify", async ({ toUserId }) => {
+    const fromUserId = socket.data.uid;
+    if (!fromUserId || typeof toUserId !== "string" || !toUserId) return;
+
+    const fromUsername = await getUsernameByUid(fromUserId);
+    if (!fromUsername) return;
+
+    // Only an actual accepted friendship may produce an "accepted" notice.
+    if (!(await areFriends(fromUserId, toUserId))) return;
+
     const targetData = onlineUsers.get(toUserId);
     if (targetData) {
-      io.to(targetData.socketId).emit("friend-request-accepted", { fromUsername });
+      for (const sid of targetData.socketIds) {
+        io.to(sid).emit("friend-request-accepted", { fromUsername, fromUserId });
+      }
     }
   });
 
   // Notify friend of a gift received
-  socket.on("friend-send-gift-notify", ({ toUserId, fromUsername, giftType, giftAmount }) => {
-    if (!toUserId) return;
+  socket.on("friend-send-gift-notify", async ({ toUserId, giftType, giftAmount }) => {
+    const fromUserId = socket.data.uid;
+    if (!fromUserId || typeof toUserId !== "string" || !toUserId) return;
+
+    const fromUsername = await getUsernameByUid(fromUserId);
+    if (!fromUsername) return;
+
+    // Gifts are a friend-only interaction.
+    if (!(await areFriends(fromUserId, toUserId))) return;
+
     const targetData = onlineUsers.get(toUserId);
     if (targetData) {
-      io.to(targetData.socketId).emit("friend-gift-received", { fromUsername, giftType, giftAmount });
+      for (const sid of targetData.socketIds) {
+        io.to(sid).emit("friend-gift-received", { fromUsername, fromUserId, giftType, giftAmount });
+      }
     }
   });
 
   // Admin push notification to online user(s)
-  socket.on("admin-push-notification", ({ targetUserId, notification }) => {
-    if (!notification) return;
-    if (targetUserId) {
-      // Send to specific user
-      const targetData = onlineUsers.get(targetUserId);
+  // M2a: authority no longer comes from a browser-supplied admin key. The
+  // requester's identity comes from the socket ticket and their admin status is
+  // re-read from `users.role` on every call, so revoking a role takes effect
+  // immediately. Payload validation and rate limiting are unchanged from M1.
+  socket.on("admin-push-notification", async (payload) => {
+    const body = (payload && typeof payload === "object" ? payload : {}) as any;
+
+    const uid = socket.data.uid;
+    const requesterIsAdmin = await isAdminUser(uid);
+    const outcome = adminPush.authorize(body, requesterIsAdmin);
+
+    if (!outcome.ok) {
+      // Only the rate limit is disclosed; every other failure is indistinguishable,
+      // so the reply does not reveal which check rejected the caller.
+      socket.emit(
+        "admin-error",
+        outcome.reason === "rate-limited" ? "Too many notifications, slow down" : "Not authorized",
+      );
+      if (outcome.reason === "unauthorized") {
+        console.warn(`[SECURITY] Rejected admin-push-notification from socket ${socket.id}`);
+      }
+      return;
+    }
+
+    const notification = sanitizeNotification(body.notification);
+    if (!notification) {
+      socket.emit("admin-error", "Invalid notification payload");
+      return;
+    }
+
+    if (outcome.scope === "user") {
+      const targetData = onlineUsers.get(body.targetUserId);
       if (targetData) {
-        io.to(targetData.socketId).emit("new-notification", notification);
+        for (const sid of targetData.socketIds) {
+          io.to(sid).emit("new-notification", notification);
+        }
       }
     } else {
-      // Broadcast to all online users
       for (const [, userData] of onlineUsers.entries()) {
-        io.to(userData.socketId).emit("new-notification", notification);
+        for (const sid of userData.socketIds) {
+          io.to(sid).emit("new-notification", notification);
+        }
       }
     }
   });
 
   // Handle disconnect
   socket.on("disconnect", () => {
-    // Remove from online users + notify friends they went offline
-    for (const [userId, userData] of onlineUsers.entries()) {
-      if (userData.socketId === socket.id) {
-        // Notify this user's friends
-        for (const fid of userData.friendIds) {
+    // M2a: a user is offline only once their LAST socket is gone. Closing the
+    // laptop must not mark the phone's session offline.
+    const uid = socket.data.uid;
+    if (uid) {
+      const { remaining, friendIds } = unregisterOnlineSocket(uid, socket.id);
+      if (remaining === 0) {
+        for (const fid of friendIds) {
           const friendData = onlineUsers.get(fid);
           if (friendData) {
-            io.to(friendData.socketId).emit("friend-status-changed", { userId, online: false });
+            for (const sid of friendData.socketIds) {
+              io.to(sid).emit("friend-status-changed", { userId: uid, online: false });
+            }
           }
         }
-        onlineUsers.delete(userId);
-        console.log(`👤 User ${userId} went offline`);
-        break;
+        console.log(`👤 User ${uid} went offline`);
+      } else {
+        console.log(`👤 User ${uid} closed one socket (${remaining} still connected)`);
       }
     }
-    
+
     console.log("❌ Client disconnected", socket.id);
+
+    // M2a (M-6): release any voice message this socket was still recording, and
+    // drop it from the voice channel. Abandoned recordings would otherwise leak
+    // buffered audio and leave a stale owner binding behind.
+    for (const messageId of Object.keys(voiceMessageChunks)) {
+      if (voiceMessageChunks[messageId]?.ownerSocketId === socket.id) {
+        delete voiceMessageChunks[messageId];
+      }
+    }
+    if (uid) {
+      for (const roomName of Object.keys(voiceChannels)) {
+        if (voiceChannels[roomName].delete(uid)) {
+          io.to(roomName).emit("voice-channel-update", {
+            roomName,
+            participants: Array.from(voiceChannels[roomName]),
+            left: { uid, name: "" },
+          });
+          if (voiceChannels[roomName].size === 0) delete voiceChannels[roomName];
+        }
+      }
+    }
 
     for (const roomName in rooms) {
       // 1. Find the player who disconnected
@@ -2870,12 +3341,20 @@ socket.on("voice-message-chunk", ({ messageId, chunk, isLast }: any) => {
           if (rooms[roomName].players.length === 0) {
             delete rooms[roomName];
             console.log(`🗑️ Room "${roomName}" deleted - no players left`);
+          } else if (disconnectedPlayer.uid && rooms[roomName].creatorUid === disconnectedPlayer.uid) {
+            // M2a (L-4): the host left the lobby - promote someone still present.
+            transferHostIfNeeded(roomName, rooms[roomName], disconnectedPlayer.uid);
           }
         } else {
           // 2. In-game: Mark player as disconnected instead of removing them
           disconnectedPlayer.disconnected = true;
           disconnectedPlayer.disconnectedAt = Date.now(); // Set timestamp for grace period
           disconnectedPlayer.socketId = ""; // Clear socketId
+
+          // M2a (L-4): an in-game host disconnect does not transfer host: the
+          // seat may come back within the grace period, and swapping host mid-game
+          // would change who controls the room for a transient network blip.
+          // Host transfer happens once they actually leave (leave-room).
           
           // If it was their turn, pass to next player
           if (disconnectedPlayer.isActive && rooms[roomName].status === "in-game") {
