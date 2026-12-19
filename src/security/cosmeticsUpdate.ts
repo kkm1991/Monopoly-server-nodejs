@@ -9,6 +9,7 @@
  */
 import {
   sanitizeEquippedItems,
+  COSMETIC_SLOTS,
   DEFAULT_COSMETIC,
   type EquippedCosmetics,
 } from "./cosmeticSanitizer.js";
@@ -38,6 +39,50 @@ export interface CosmeticsUpdateOutcome {
   updated?: boolean;
   player?: CosmeticsPlayer;
   equippedItems?: EquippedCosmetics;
+}
+
+/**
+ * Builds the complete four-slot equipped state from a trusted economy record.
+ * Used both by room create/join/reconnect hydration and by the update handler's
+ * trusted fallback, so no path can accidentally reconstruct a three-slot shape
+ * that drops `effect`.
+ */
+export function buildTrustedEquippedItems(
+  economyAndCosmetics: any = {},
+): EquippedCosmetics {
+  return {
+    dice_skin: economyAndCosmetics.dice_skin || DEFAULT_COSMETIC,
+    board_theme: economyAndCosmetics.board_theme || DEFAULT_COSMETIC,
+    avatar: economyAndCosmetics.avatar || DEFAULT_COSMETIC,
+    effect: economyAndCosmetics.effect || DEFAULT_COSMETIC,
+  };
+}
+
+/**
+ * Drops cosmetic slots whose value already equals the trusted state. Older
+ * clients send all four slots, and an unchanged legacy slot that is absent from
+ * `user_cosmetics` must not block an unrelated slot (for example, equipping an
+ * effect) from being validated and applied. Unknown keys and changed values are
+ * kept so the sanitizer still rejects them.
+ */
+function onlyChangedCosmeticSlots(
+  payload: unknown,
+  trusted: EquippedCosmetics,
+): unknown {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return payload;
+  }
+  const changed: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(payload as Record<string, unknown>)) {
+    if (
+      (COSMETIC_SLOTS as readonly string[]).includes(key) &&
+      value === trusted[key as keyof EquippedCosmetics]
+    ) {
+      continue;
+    }
+    changed[key] = value;
+  }
+  return changed;
 }
 
 /**
@@ -78,18 +123,15 @@ export async function resolveCosmeticsUpdate(
     return { ok: false, reason: "economy-unavailable" };
   }
 
-  const trusted: EquippedCosmetics = {
-    dice_skin: economyAndCosmetics.dice_skin || DEFAULT_COSMETIC,
-    board_theme: economyAndCosmetics.board_theme || DEFAULT_COSMETIC,
-    avatar: economyAndCosmetics.avatar || DEFAULT_COSMETIC,
-    effect: economyAndCosmetics.effect || "default",
-  };
+  const trusted = buildTrustedEquippedItems(economyAndCosmetics);
 
   if (equippedItems) {
     const owned = new Set(economyAndCosmetics.ownedItems || []);
-    const sanitized = await sanitizeEquippedItems(equippedItems, trusted, {
-      validate: (_slot, value) => owned.has(value),
-    });
+    const sanitized = await sanitizeEquippedItems(
+      onlyChangedCosmeticSlots(equippedItems, trusted),
+      trusted,
+      { validate: (_slot, value) => owned.has(value) },
+    );
     if (!sanitized.ok || !sanitized.value) {
       return { ok: false, reason: "invalid" };
     }

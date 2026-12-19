@@ -316,7 +316,7 @@ import { AdminPushAuthorizer, sanitizeNotification } from './src/security/adminA
 import { consumeTicket, startTicketCleanup } from './src/security/ticketStore.js';
 import { isAdminUser, getUsernameByUid, areFriends } from './src/security/adminRole.js';
 import { authorizePlayerAction, ownsPlayer, isRoomHost, selectNextHost } from './src/security/socketIdentity.js';
-import { resolveCosmeticsUpdate } from './src/security/cosmeticsUpdate.js';
+import { buildTrustedEquippedItems, resolveCosmeticsUpdate } from './src/security/cosmeticsUpdate.js';
 import { verifyInternalRequest } from './src/security/internalAuth.js';
 import { settleBankruptcy, findNextTurnIndex } from './src/rules/bankruptcyRules.js';
 initSocketService(io);
@@ -851,12 +851,7 @@ io.on("connection", (socket) => {
           isActive: false,
           color: user.color || "",
           wins: playerWins,
-          equippedItems: {
-            dice_skin: economyAndCosmetics.dice_skin,
-            board_theme: economyAndCosmetics.board_theme,
-            avatar: economyAndCosmetics.avatar,
-            effect: economyAndCosmetics.effect || "default",
-          },
+          equippedItems: buildTrustedEquippedItems(economyAndCosmetics),
           inventory: {
             chanceCards: [],
             communityChestCards: [],
@@ -924,12 +919,7 @@ io.on("connection", (socket) => {
 
       // Refresh their cosmetics returning from the shop
       const economyAndCosmetics = await fetchPlayerEconomy(joinerUid);
-      existingPlayer.equippedItems = {
-        dice_skin: economyAndCosmetics.dice_skin,
-        board_theme: economyAndCosmetics.board_theme,
-        avatar: economyAndCosmetics.avatar,
-        effect: economyAndCosmetics.effect || "default",
-      };
+      existingPlayer.equippedItems = buildTrustedEquippedItems(economyAndCosmetics);
 
       console.log(`🔌 Player ${existingPlayer.name} reconnected/joined back to ${roomName}`);
       
@@ -975,12 +965,7 @@ io.on("connection", (socket) => {
       isActive: false,
       color: user.color || "",
       wins: playerWins,
-      equippedItems: {
-        dice_skin: economyAndCosmetics.dice_skin,
-        board_theme: economyAndCosmetics.board_theme,
-        avatar: economyAndCosmetics.avatar,
-        effect: economyAndCosmetics.effect || "default",
-      },
+      equippedItems: buildTrustedEquippedItems(economyAndCosmetics),
       inventory: {
         chanceCards: [],
         communityChestCards: [],
