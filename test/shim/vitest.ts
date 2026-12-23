@@ -70,6 +70,7 @@ class AssertionError extends Error {
 type Matchers = {
   toBe: (expected: unknown) => void;
   toEqual: (expected: unknown) => void;
+  toMatchObject: (expected: unknown) => void;
   toBeNull: () => void;
   toBeUndefined: () => void;
   toBeDefined: () => void;
@@ -95,6 +96,23 @@ const buildMatchers = (actual: unknown, negate: boolean): Matchers => {
       check(actual === expected, `expected ${show(actual)} to be ${show(expected)}`, `expected ${show(actual)} not to be ${show(expected)}`),
     toEqual: (expected) =>
       check(deepEqual(actual, expected), `expected ${show(actual)} to equal ${show(expected)}`, `expected ${show(actual)} not to equal ${show(expected)}`),
+    toMatchObject: (expected) => {
+      const matches = (value: unknown, pattern: unknown): boolean => {
+        if (!isObject(value) || !isObject(pattern)) return deepEqual(value, pattern);
+        if (Array.isArray(value) !== Array.isArray(pattern)) return false;
+        return Object.keys(pattern).every((key) =>
+          matches(
+            Array.isArray(value) ? (value as any)[Number(key)] : (value as Record<string, unknown>)[key],
+            Array.isArray(pattern) ? (pattern as any)[Number(key)] : (pattern as Record<string, unknown>)[key],
+          ),
+        );
+      };
+      check(
+        matches(actual, expected),
+        `expected ${show(actual)} to match object ${show(expected)}`,
+        `expected ${show(actual)} not to match object ${show(expected)}`,
+      );
+    },
     toBeNull: () => check(actual === null, `expected ${show(actual)} to be null`, `expected ${show(actual)} not to be null`),
     toBeUndefined: () => check(actual === undefined, `expected ${show(actual)} to be undefined`, `expected something not to be undefined`),
     toBeDefined: () => check(actual !== undefined, 'expected value to be defined', `expected ${show(actual)} to be undefined`),

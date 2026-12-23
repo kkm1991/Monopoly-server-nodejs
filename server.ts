@@ -2,33 +2,11 @@ import express from "express";
 import { createServer } from "http";
 import { Server } from "socket.io";
 import cors from "cors";
-import dotenv from "dotenv";
-import path from 'path';
-import fs from 'fs';
-import { fileURLToPath } from 'url';
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
-// Try multiple locations for .env files to support both local and production layouts
-const envLocations = [
-  path.join(process.cwd(), '.env'),
-  path.join(process.cwd(), '.env.local'),
-  path.join(process.cwd(), '../monopoloy-project/.env.local'),
-  path.join(__dirname, '../../.env'),
-];
-
-for (const location of envLocations) {
-  if (fs.existsSync(location)) {
-    dotenv.config({ path: location });
-    console.log(`✅ Loaded environment from: ${location}`);
-    break;
-  }
-}
 
 import { updatePlayerStats, fetchPlayerWins, fetchPlayerEconomy, fetchPlayerEconomyOrNull, rewardPlayers } from './src/services/dbService.js';
 
 const app = express();
+const __serverStartedGlobally = !(globalThis as any).__MYANMOD_SERVER_TEST_NO_START__;
 const NODE_ENV = process.env.NODE_ENV || "development";
 const isProdLike = NODE_ENV === 'production' || 
                    process.env.CLIENT_API_URL?.includes('myanmarpoly') || 
@@ -175,15 +153,17 @@ app.post("/internal/admin-push", async (req, res) => {
     const target = onlineUsers.get(body.targetUserId as string);
     if (target) {
       for (const sid of target.socketIds) {
-        io.to(sid).emit("new-notification", notification);
-        delivered += 1;
+        if (emitToConnectedSocket(io, sid, "new-notification", notification)) {
+          delivered += 1;
+        }
       }
     }
   } else {
     for (const [, userData] of onlineUsers.entries()) {
       for (const sid of userData.socketIds) {
-        io.to(sid).emit("new-notification", notification);
-        delivered += 1;
+        if (emitToConnectedSocket(io, sid, "new-notification", notification)) {
+          delivered += 1;
+        }
       }
     }
   }
@@ -222,7 +202,7 @@ const server = createServer((req, res) => {
     const connectedSockets = io?.engine?.clientsCount || 0;
     const capacityRatio = connectedSockets / MAX_CONNECTIONS;
     
-    const roomList = Object.entries(rooms).map(([name, room]) => ({
+    const roomList = Object.entries(rooms as Record<string, Room>).map(([name, room]) => ({
       name,
       status: room.status,
       playerCount: room.players.length,
@@ -311,11 +291,18 @@ const io = new Server(server, {
   perMessageDeflate: false // Disable compression to reduce overhead
 });
 
-import { initSocketService, broadcastToRoom } from './src/services/socketService.js';
+import { initSocketService, broadcastToRoom, emitToConnectedSocket } from './src/services/socketService.js';
 import { AdminPushAuthorizer, sanitizeNotification } from './src/security/adminAuthorization.js';
 import { consumeTicket, startTicketCleanup } from './src/security/ticketStore.js';
 import { isAdminUser, getUsernameByUid, areFriends } from './src/security/adminRole.js';
 import { authorizePlayerAction, ownsPlayer, isRoomHost, selectNextHost } from './src/security/socketIdentity.js';
+import {
+  authorizeGameplayParticipant,
+  authorizeRoomParticipant,
+  isActivePlayerUid,
+  resolveRoomParticipant,
+  resolveRoomRole,
+} from './src/security/roomRoles.js';
 import { buildTrustedEquippedItems, refreshPlayersCosmeticsBeforeStart, resolveCosmeticsUpdate } from './src/security/cosmeticsUpdate.js';
 import { verifyInternalRequest } from './src/security/internalAuth.js';
 import { settleBankruptcy, findNextTurnIndex } from './src/rules/bankruptcyRules.js';
@@ -361,7 +348,7 @@ const drawCard = (deck: number[]) => {
 
 // Chance (ကံစမ်းမဲ) ကတ်များ၏ Logic
 import { propertyRentData, colorGroups } from './src/utils/constants.js';
-import { Player, CardOffer, Room } from './src/types/index.js';
+import type { Player, CardOffer, Room } from './src/types/index.js';
 
 // In-memory rooms
 import { rooms, gameTimers, propertyBuildings, activeAuctions, pendingPurchases, animatingPlayers, turnCooldowns, startingGames } from './src/services/gameState.js';
@@ -440,28 +427,88 @@ const deduplicatePlayers = <T extends { uid: string }>(players: T[]): T[] => {
   }, []);
 };
 
-// Helper to emit rooms with deduplicated players
-const emitRooms = () => {
+// Helper to emit rooms with deduplicated players/viewers through the
+// authoritative public serializer (which strips server-only offer maps).
+const buildRoomListSnapshot = (): Record<string, any> => {
   const deduplicatedRooms: Record<string, any> = {};
   for (const [roomName, room] of Object.entries(rooms)) {
-    deduplicatedRooms[roomName] = {
-      ...room,
-      players: deduplicatePlayers(room.players),
-    };
+    const publicRoom = serializePublicRoom(room, propertyBuildings[roomName]);
+    publicRoom.players = deduplicatePlayers(
+      Array.isArray(publicRoom.players) ? publicRoom.players : [],
+    );
+    publicRoom.viewers = deduplicatePlayers(
+      Array.isArray(publicRoom.viewers) ? publicRoom.viewers : [],
+    );
+    deduplicatedRooms[roomName] = publicRoom;
   }
-  io.emit("update-rooms", { rooms: deduplicatedRooms, serverTime: Date.now() });
+  return deduplicatedRooms;
+};
+
+const buildPublicRoomsPayload = () => ({
+  rooms: buildRoomListSnapshot(),
+  serverTime: Date.now(),
+});
+
+// Helper to emit rooms with deduplicated players
+const emitRooms = () => {
+  io.emit("update-rooms", buildPublicRoomsPayload());
 };
 
 // Helper to emit rooms to a specific socket
 const emitRoomsToSocket = (socket: any) => {
-  const deduplicatedRooms: Record<string, any> = {};
-  for (const [roomName, room] of Object.entries(rooms)) {
-    deduplicatedRooms[roomName] = {
-      ...room,
-      players: deduplicatePlayers(room.players),
-    };
+  socket.emit("update-rooms", buildPublicRoomsPayload());
+};
+
+// Route every direct update-rooms emission through the public serializer.
+const emitRoomUpdate = (roomName: string) => {
+  io.to(roomName).emit("update-rooms", buildPublicRoomsPayload());
+};
+
+const getParticipantSocketId = (room: any, uid: string): string | null => {
+  const participant =
+    (Array.isArray(room?.players) ? room.players.find((p: any) => p.uid === uid) : undefined) ||
+    (Array.isArray(room?.viewers) ? room.viewers.find((v: any) => v.uid === uid) : undefined);
+  const socketId = participant?.socketId;
+  return typeof socketId === "string" && socketId.length > 0 && socketId !== "bot"
+    ? socketId
+    : null;
+};
+
+const emitPrivateParticipant = (
+  room: any,
+  uid: string,
+  event: string,
+  payload: any,
+  fallbackSocket?: any,
+) => {
+  const socketId = getParticipantSocketId(room, uid);
+  const delivered = socketId
+    ? emitToConnectedSocket(io, socketId, event, payload)
+    : false;
+  if (!delivered && fallbackSocket) {
+    fallbackSocket.emit(event, payload);
   }
-  socket.emit("update-rooms", { rooms: deduplicatedRooms, serverTime: Date.now() });
+};
+
+const emitActionError = (
+  socket: any,
+  reason: string | undefined,
+  messages: Record<string, string>,
+  fallback = "Action not allowed",
+) => {
+  socket.emit("error", (reason && messages[reason]) || fallback);
+};
+
+// Private force-sell prompt: only the indebted active player receives the
+// debt id/amount/deadline. Viewers and other players only see public events.
+const emitForceSellRequiredToPlayer = (roomName: string, uid: string, payload: unknown): boolean => {
+  const room = rooms[roomName];
+  const target = room?.players.find((p) => p.uid === uid);
+  if (!target || target.isBot || !target.socketId) return false;
+  const targetSocket = io.sockets.sockets.get(target.socketId);
+  if (!targetSocket) return false;
+  targetSocket.emit("force-sell-required", payload);
+  return true;
 };
 
 /**
@@ -508,9 +555,40 @@ const transferHostIfNeeded = (roomName: string, room: any, previousHostUid: stri
 
 
 
-import { calculateRent, checkWinCondition, hasColorMonopoly, nearestCell, nearestUtility, railroads, utilities, findPropertyOwner, endGame, startGameTimer } from './src/services/gameLogic.js';
+import { calculateRent, checkWinCondition, hasColorMonopoly, nearestCell, nearestUtility, railroads, utilities, findPropertyOwner, endGame, startGameTimer, registerGameEndCleanup } from './src/services/gameLogic.js';
 import { registerTradeHandlers } from './src/controllers/tradeController.js';
-import { resolveCardEffect } from './src/rules/cardRules.js';
+import type { CardDeck } from './src/rules/cardRules.js';
+import { createCardDrawCoordinator } from './src/services/cardDrawCoordinator.js';
+import { createDebtLedger, buildForceSellRequiredPayload, countSellableProperties } from './src/services/debtLedger.js';
+import { applyCardEffectWithContext } from './src/services/cardEffectService.js';
+import { createCardTurnService } from './src/services/cardTurnService.js';
+import { createBotTurnService } from './src/services/botTurnService.js';
+import { createPropertyDecisionService } from './src/services/propertyDecisionService.js';
+import {
+  resolveBankruptcyCreditor,
+  applyPropertyPurchase,
+  applyBuildingAction,
+  executeSellPropertyToBank,
+  validateJailCardDecision,
+  validateAuctionStart,
+  validateAuctionBid,
+  validateAuctionSettlement,
+  settleAuctionAward,
+  createStoredTradeOffer,
+  acceptStoredTradeOffer,
+  declineStoredTradeOffer,
+} from './src/services/gameActionService.js';
+import {
+  createBoundAuction,
+  cancelAuctionForRoom,
+  cancelAuctionForRoomInstance,
+  getBoundActiveAuction,
+  isAuctionBoundToRoom,
+  scheduleBoundAuctionTimeout,
+  validateBoundAuctionCompletion,
+  completeBoundAuction,
+} from './src/services/auctionLifecycleService.js';
+import { serializePublicRoom } from './src/services/publicRoomService.js';
 
 // M0 extraction: chanceEffects / communityEffects now live in ./src/rules/cardRules.js.
 // They are pure functions that record their socket emissions instead of emitting them.
@@ -526,177 +604,130 @@ import { resolveCardEffect } from './src/rules/cardRules.js';
 // (logging, move-result, rent, bankruptcy, update-rooms) but delegates steps 1-4
 // (room lookup, player lookup, deck selection, card lookup + inCardDraw reset)
 // to resolveCardEffect.
+// Server-authoritative pending force-sell/debt records (shared by the card
+// effect path and the pay-debt / bankruptcy handlers).
+let cardTurnService: ReturnType<typeof createCardTurnService>;
+const debtLedger = createDebtLedger({
+  onDebtOpened: (debt) => cardTurnService.scheduleDebtTimeout(debt),
+  onDebtCancelled: (debt, reason) => cardTurnService.cancelDebtTimeoutForDebt(debt, reason),
+});
+
 const applyCardEffect = (
   roomName: string,
   uid: string,
-  deckType: string,
+  deckType: CardDeck,
   cardId: number,
-) => {
+) => applyCardEffectWithContext(
+  {
+    getRoom: (name) => rooms[name],
+    getPropertyBuildings: (name) => propertyBuildings[name],
+    emitToRoom: (name, event, payload) => {
+      io.to(name).emit(event, payload);
+    },
+    emitToPlayerSocket: (name, targetUid, event, payload) => {
+      if (event === "force-sell-required") {
+        return emitForceSellRequiredToPlayer(name, targetUid, payload);
+      }
+      const target = rooms[name]?.players.find((p) => p.uid === targetUid);
+      if (!target || target.isBot || !target.socketId) return false;
+      const targetSocket = io.sockets.sockets.get(target.socketId);
+      if (!targetSocket) return false;
+      targetSocket.emit(event, payload);
+      return true;
+    },
+    emitUpdateRooms: (name) => {
+      emitRoomUpdate(name);
+    },
+    endGame: (name, winner, reason) => {
+      void endGame(name, winner, reason);
+    },
+    debtLedger,
+  },
+  roomName,
+  uid,
+  deckType,
+  cardId,
+);
+
+/**
+ * Complete a turn after a pending card draw (manual confirm or automatic draw)
+ * has fully resolved and no nested draw remains.
+ */
+function completeCardTurn(roomName: string, uid: string, reason: string) {
   const room = rooms[roomName];
-  if (!room) return;
-
-  // Preserve the original early return: a missing player never reaches the
-  // update-rooms emit. resolveCardEffect repeats this lookup so that the pure
-  // module stays self-contained.
-  const existingPlayer = room.players.find((p) => p.uid === uid);
-  if (!existingPlayer) return;
-
-  const resolved = resolveCardEffect(room, uid, deckType, cardId);
-
-  if (resolved) {
-    const player = resolved.player;
-    const oldPos = resolved.oldPosition;
-
-    console.log(
-      `✅ Applied ${deckType} card ID ${cardId} for player ${player.name}`,
-    );
-    console.log(player);
-
-    // If position changed, emit move-result so client animates it
-    if (player.position !== oldPos) {
-      // Find next player index to match the move-result format (even though turn passes later)
-      // Actually, we plan to pass turn AFTER this function based on the client call.
-      // But move-result expects a nextPlayerUid.
-      // Let's calculate who WOULD be next.
-      const currentIndex = room.players.findIndex((p) => p.uid === uid);
-      const nextIndex = (currentIndex + 1) % room.players.length;
-
-      // Check for backward movement (Card 8: Go Back 3 Spaces)
-      let isBackward = false;
-      if (deckType === "chance" && cardId === 8) {
-        isBackward = true;
-      }
-
-      let nextUid = room.players[nextIndex].uid;
-      // If player triggered another draw (e.g. Chance -> Community), turn stays with them
-      if (player.inCardDraw) {
-        nextUid = player.uid;
-      }
-
-      io.to(roomName).emit("move-result", {
-        uid,
-        from: oldPos,
-        to: player.position,
-        money: player.money,
-        nextPlayerUid: nextUid, // Correctly anticipate turn pass or stay
-        isBackward,
-      });
-
-      // ================= RENT PAYMENT FOR CARD MOVEMENTS =================
-      // Check if landed on owned property and pay rent (for cards that move to properties)
-      // Skip rent check for: GO (0), Jail (10), Chance/Community positions
-      const skipRentPositions = [0, 10, 2, 7, 17, 22, 33, 36]; // GO, Jail, Chance, Community
-      if (!skipRentPositions.includes(player.position)) {
-        const cardBuildingLevel = propertyBuildings[roomName]?.[player.position] || 0;
-        const rentResult = calculateRent(room, player.position, roomName, 0, cardBuildingLevel); // dice=0 for card movement
-        
-        if (rentResult.owner && rentResult.owner.uid !== player.uid && rentResult.rentAmount > 0) {
-          // Check if player has enough money
-          if (player.money < rentResult.rentAmount) {
-            // Player cannot pay full rent - check if they have assets to sell
-            const hasProperties = player.inventory.properties.length > 0;
-            const totalPropertiesValue = player.inventory.properties.reduce((sum: number, propIdx: number) => {
-              let origPrice = 0;
-              if (propIdx <= 10) origPrice = propIdx * 20;
-              else if (propIdx <= 20) origPrice = propIdx * 15;
-              else if (propIdx <= 30) origPrice = propIdx * 12;
-              else origPrice = propIdx * 10;
-              return sum + Math.floor(origPrice / 2); // Sell price is half
-            }, 0);
-            
-            const canPayBySelling = totalPropertiesValue >= (rentResult.rentAmount - player.money);
-            
-            if (hasProperties && canPayBySelling) {
-              // Player has properties to sell - emit force-sell event
-              console.log(`🏦 ${player.name} needs to sell properties to pay Ks ${rentResult.rentAmount} rent from card (has Ks ${player.money})`);
-              
-              io.to(roomName).emit("force-sell-required", {
-                uid: player.uid,
-                debtAmount: rentResult.rentAmount - player.money,
-                totalRent: rentResult.rentAmount,
-                ownerUid: rentResult.owner.uid,
-                propertyIndex: player.position,
-                hasHotel: rentResult.hasHotel,
-                hasMonopoly: rentResult.hasMonopoly,
-              });
-              
-              io.to(roomName).emit("update-rooms", rooms);
-              return; // Stop here - wait for player to sell
-            } else {
-              // Player has no properties or not enough - go bankrupt
-              const amountPaid = player.money;
-              player.money = 0;
-              player.bankrupt = true;
-              rentResult.owner.money += amountPaid;
-              
-              console.log(`💀 ${player.name} is BANKRUPT from card! Couldn't pay Ks ${rentResult.rentAmount}, paid Ks ${amountPaid}`);
-              
-              io.to(roomName).emit("player-bankrupt", {
-                uid: player.uid,
-                name: player.name,
-                debtAmount: rentResult.rentAmount - amountPaid,
-                paidAmount: amountPaid,
-                ownerUid: rentResult.owner.uid,
-                ownerName: rentResult.owner.name,
-              });
-              
-              io.to(roomName).emit("rent-paid", {
-                fromUid: player.uid,
-                toUid: rentResult.owner.uid,
-                propertyIndex: player.position,
-                amount: amountPaid,
-                hasHotel: rentResult.hasHotel,
-                hasMonopoly: rentResult.hasMonopoly,
-                isPartial: true,
-                isBankruptcy: true,
-                baseRent: rentResult.baseRent,
-                buildingLevel: rentResult.buildingLevel,
-                houseCount: rentResult.houseCount,
-              });
-              
-              // Check for winner
-              const winCheck = checkWinCondition(roomName);
-              if (winCheck.hasWinner && winCheck.winner) {
-                endGame(roomName, winCheck.winner, "last-standing");
-              }
-            }
-          } else {
-            // Pay full rent
-            player.money -= rentResult.rentAmount;
-            rentResult.owner.money += rentResult.rentAmount;
-            
-            console.log(`💰 ${player.name} paid Ks ${rentResult.rentAmount} rent to ${rentResult.owner.name} from card ${rentResult.hasHotel ? '(with hotel)' : ''} ${rentResult.hasMonopoly ? '(monopoly bonus)' : ''}`);
-            
-            io.to(roomName).emit("rent-paid", {
-              fromUid: player.uid,
-              toUid: rentResult.owner.uid,
-              propertyIndex: player.position,
-              amount: rentResult.rentAmount,
-              hasHotel: rentResult.hasHotel,
-              hasMonopoly: rentResult.hasMonopoly,
-              isPartial: false,
-              isFromCard: true,
-              baseRent: rentResult.baseRent,
-              buildingLevel: rentResult.buildingLevel,
-              houseCount: rentResult.houseCount,
-            });
-          }
-        }
-      }
-    }
-
-    // player.inCardDraw = false; // Moved to before effect application
-  } else {
-    // logic မရှိသေးသော ကတ်နံပါတ်ဆိုလျှင် log ထုတ်ပြမည်
-    // An unknown card id still falls through to the update-rooms emit below,
-    // exactly as it did before the extraction.
-    console.log(`⚠️ No logic defined for ${deckType} card ID: ${cardId}`);
+  if (!room || room.status !== "in-game") {
+    processingBots.delete(`${roomName}_${uid}`);
+    return;
   }
 
-  // ၅။ အပြောင်းအလဲများပြီးနောက် Room State ကို Update လုပ်ရန်အတွက်
-  // ဒီ function ပြီးရင်
-  io.to(roomName).emit("update-rooms", rooms);
-};
+  const player = room.players.find((p) => p.uid === uid);
+  if (!player) {
+    processingBots.delete(`${roomName}_${uid}`);
+    return;
+  }
+
+  if (player.isBot) {
+    const botKey = `${roomName}_${uid}`;
+    void passBotTurn(roomName, uid)
+      .catch((error) => console.error(`❌ passBotTurn failed after card for ${uid} in ${roomName}:`, error))
+      .finally(() => {
+        processingBots.delete(botKey);
+      });
+    return;
+  }
+
+  player.inCardDraw = false;
+  const advanced = cardTurnService.completeHumanCardTurn(roomName, uid, reason);
+  if (advanced) {
+    const nextPlayer = room.players.find((p) => p.isActive);
+    console.log(`✅ Card turn complete for ${uid} in ${roomName} (${reason}); next: ${nextPlayer?.uid}`);
+  } else {
+    emitRoomUpdate(roomName);
+  }
+}
+
+const cardDraw = createCardDrawCoordinator({
+  getRoom: (roomName) => rooms[roomName],
+  now: () => Date.now(),
+  drawCard: (deckType) => drawCard(deckType === "chance" ? chanceDeck : communityDeck),
+  applyCardEffect: (roomName, uid, deckType, cardId) => {
+    const room = rooms[roomName];
+    const player = room?.players.find((p) => p.uid === uid);
+    if (player?.isBot) {
+      // Preserve the bot animation-start signal that preceded effect application
+      // in the previous bot card flow.
+      io.to(roomName).emit("animation-start", { roomName, uid });
+    }
+    return applyCardEffect(roomName, uid, deckType, cardId);
+  },
+  emitToRoom: (roomName, event, payload) => {
+    io.to(roomName).emit(event, payload);
+  },
+  emitToSocket: (socket, event, payload) => {
+    socket.emit(event, payload);
+  },
+  emitUpdateRooms: (roomName) => {
+    emitRoomUpdate(roomName);
+  },
+  completeTurn: completeCardTurn,
+  onPendingDrawStarted: (roomName) => {
+    const room = rooms[roomName];
+    if (room) room.lastTurnTimestamp = Date.now();
+  },
+  onPendingDrawResolved: (roomName) => {
+    const room = rooms[roomName];
+    if (room) room.lastTurnTimestamp = Date.now();
+  },
+  markActivity: (roomName) => {
+    const room = rooms[roomName];
+    if (room) room.lastTurnTimestamp = Date.now();
+  },
+  schedule: (callback, ms) => setTimeout(callback, ms),
+  cancel: (handle) => clearTimeout(handle),
+  onError: (error, context) => {
+    console.error(`❌ Card draw error (${context}):`, error);
+  },
+});
 
 
 
@@ -737,8 +768,81 @@ const returnAssetsToBank = (roomName: string, player: Player) => {
   return { properties: propertiesToReturn, chanceCards, communityCards };
 };
 
+cardTurnService = createCardTurnService({
+  getRoom: (roomName) => rooms[roomName],
+  getCardDraw: () => cardDraw,
+  debtLedger,
+  emitToRoom: (roomName, event, payload) => {
+    io.to(roomName).emit(event, payload);
+  },
+  emitToSocket: (socket, event, payload) => {
+    socket.emit(event, payload);
+  },
+  emitUpdateRooms: (roomName) => {
+    emitRoomUpdate(roomName);
+  },
+  returnAssetsToBank,
+  checkWinCondition,
+  endGame: (roomName, winner, reason) => {
+    void endGame(roomName, winner, reason);
+  },
+  getRoomGeneration: (roomName) => cardDraw.getRoomGeneration(roomName),
+  schedule: (callback, ms) => setTimeout(callback, ms),
+  cancel: (handle) => clearTimeout(handle),
+});
 
+const propertyDecisionService = createPropertyDecisionService({
+  applyPurchase: (params) => applyPropertyPurchase(params),
+  advanceTurn: (roomName, uid, options) =>
+    cardTurnService.advanceTurnToNextEligible(roomName, uid, options),
+  onPurchaseApplied: ({ roomName, uid, propertyIndex, purchase }) => {
+    const player = purchase.player;
+    console.log(`✅ Player ${player.name} bought property ${propertyIndex} for $${purchase.price}`);
+    console.log(`📦 Player inventory now:`, player.inventory);
+    io.to(roomName).emit("property-bought", {
+      uid,
+      propertyIndex,
+      price: purchase.price,
+    });
+  },
+});
 
+const clearPendingDecisionForParticipant = (
+  roomName: string,
+  room: any,
+  uid: string,
+  reason: string,
+) => {
+  const pending = propertyDecisionService.getPending(room);
+  if (!pending || pending.uid !== uid) return false;
+  if (pending.mode === "auction") {
+    const auction = activeAuctions[roomName];
+    if (auction && auction.roomRef === room && auction.active === true) {
+      cancelAuctionForRoomInstance(activeAuctions, roomName, room);
+      io.to(roomName).emit("auction-ended", {
+        propertyIndex: pending.propertyIndex,
+        winnerUid: null,
+        finalPrice: 0,
+        message: "Auction cancelled because the player left the property decision.",
+      });
+    }
+  }
+  propertyDecisionService.clearForPlayer(room, uid);
+  console.log(`🧹 Cleared pending property decision for ${uid} in ${roomName} (${reason})`);
+  return true;
+};
+
+registerGameEndCleanup((roomName, reason, endedRoom) => {
+  if (endedRoom) {
+    cancelAuctionForRoomInstance(activeAuctions, roomName, endedRoom);
+    propertyDecisionService.clearRoom(endedRoom);
+  }
+  cardDraw.invalidateRoom(roomName, reason);
+  debtLedger.cancelDebt(roomName, reason);
+  for (const key of Array.from(processingBots)) {
+    if (key.startsWith(`${roomName}_`)) processingBots.delete(key);
+  }
+});
 
 
 io.on("connection", (socket) => {
@@ -818,6 +922,7 @@ io.on("connection", (socket) => {
           },
         },
       ],
+      viewers: [],
       maxPlayers,
       status: "waiting",
     };
@@ -875,6 +980,10 @@ io.on("connection", (socket) => {
       // Reconnect the player - update socket ID and status
       existingPlayer.disconnected = false;
       existingPlayer.socketId = socket.id;
+      if (existingPlayer.bankrupt || existingPlayer.surrendered) {
+        existingPlayer.isActive = false;
+        socket.emit("joined-as-viewer", { roomName });
+      }
 
       // Refresh their cosmetics returning from the shop
       const economyAndCosmetics = await fetchPlayerEconomy(joinerUid);
@@ -890,6 +999,21 @@ io.on("connection", (socket) => {
         name: existingPlayer.name,
         message: "Welcome back! You have rejoined the game.",
       });
+
+      // Pending card/debt replay is private to an ACTIVE player. Bankrupt or
+      // surrendered viewers reconnect with viewer status only.
+      const reconnectedRole = resolveRoomRole(room, existingPlayer.uid);
+      if (reconnectedRole === "ACTIVE_PLAYER") {
+        // If the player reconnects while a card draw is pending, replay the
+        // authoritative prompt/card to this socket so they can finish it (or let
+        // the backend deadline auto-resolve it).
+        cardDraw.emitPendingToSocket(socket, roomName, existingPlayer.uid);
+
+        // Replay any pending card/dice force-sell debt to this player only, so a
+        // full browser reload can restore the existing dialog/workflow without
+        // creating a duplicate debt record.
+        cardTurnService.emitPendingDebtToSocket(socket, roomName, existingPlayer.uid);
+      }
       
       // Notify other players
       io.to(roomName).emit("player-reconnected-notification", {
@@ -900,10 +1024,33 @@ io.on("connection", (socket) => {
       return;
     }
 
-    if (room.players.length >= room.maxPlayers) {
-      socket.emit("error", "Room full");
+    // Reconnect an existing viewer without ever promoting them or creating a
+    // duplicate viewer entry.
+    if (!Array.isArray(room.viewers)) room.viewers = [];
+    const existingViewer = room.viewers.find((v) => v.uid === joinerUid);
+    if (existingViewer) {
+      const viewerSocketIsLive =
+        !existingViewer.disconnected &&
+        typeof existingViewer.socketId === "string" &&
+        existingViewer.socketId !== "";
+      if (viewerSocketIsLive && existingViewer.socketId !== socket.id) {
+        socket.emit("error", "You are already in this room in another tab or device");
+        return;
+      }
+      existingViewer.disconnected = false;
+      existingViewer.socketId = socket.id;
+      socket.join(roomName);
+      emitRooms();
+      socket.emit("room-joined", roomName);
+      socket.emit("joined-as-viewer", { roomName });
       return;
     }
+
+    // Before the game starts, available player slots keep the existing lobby
+    // join rules. Once the game starts (or the lobby is full), new participants
+    // can only join as viewers; they are never seated as active players.
+    const canJoinAsWaitingPlayer =
+      room.status === "waiting" && room.players.length < room.maxPlayers;
 
     // Fetch player's wins and economy/cosmetics from database
     const playerWins = await fetchPlayerWins(joinerUid);
@@ -913,28 +1060,45 @@ io.on("connection", (socket) => {
     // join under another player's name.
     const joinerName = (await getUsernameByUid(joinerUid)) ?? user?.name ?? "Player";
 
-    room.players.push({
-      uid: joinerUid,
-      name: joinerName,
-      identifier: user?.identifier,
-      socketId: socket.id,
-      money: 1500,
-      position: 0,
-      inCardDraw: false,
-      isActive: false,
-      color: user.color || "",
-      wins: playerWins,
-      equippedItems: buildTrustedEquippedItems(economyAndCosmetics),
-      inventory: {
-        chanceCards: [],
-        communityChestCards: [],
-        properties: [],
-      },
-    });
+    if (canJoinAsWaitingPlayer) {
+      room.players.push({
+        uid: joinerUid,
+        name: joinerName,
+        identifier: user?.identifier,
+        socketId: socket.id,
+        money: 1500,
+        position: 0,
+        inCardDraw: false,
+        isActive: false,
+        color: user.color || "",
+        wins: playerWins,
+        equippedItems: buildTrustedEquippedItems(economyAndCosmetics),
+        inventory: {
+          chanceCards: [],
+          communityChestCards: [],
+          properties: [],
+        },
+      });
+    } else {
+      room.viewers.push({
+        uid: joinerUid,
+        name: joinerName,
+        identifier: user?.identifier,
+        socketId: socket.id,
+        disconnected: false,
+        color: user.color || "",
+        wins: playerWins,
+        equippedItems: buildTrustedEquippedItems(economyAndCosmetics),
+        joinedAt: Date.now(),
+      });
+    }
 
     socket.join(roomName);
     emitRooms();
     socket.emit("room-joined", roomName);
+    if (!canJoinAsWaitingPlayer) {
+      socket.emit("joined-as-viewer", { roomName });
+    }
   });
 
   // Add bot to room (only in waiting status)
@@ -992,6 +1156,12 @@ io.on("connection", (socket) => {
       socket.emit("error", "Only the host can remove bots");
       return;
     }
+    // A bankrupt/surrendered former player remains in the room as a viewer and
+    // must not mutate live game state through host privileges.
+    if (room.status === "in-game" && !isActivePlayerUid(room, socket.data.uid)) {
+      socket.emit("error", "Only an active player host can remove bots");
+      return;
+    }
 
     const botTarget = room.players.find((p) => p.uid === botUid);
     if (!botTarget || !botTarget.isBot) {
@@ -1004,15 +1174,40 @@ io.on("connection", (socket) => {
     if (processingBots.has(botKey)) {
       processingBots.delete(botKey);
     }
+    cardDraw.cancelTurnLocksForPlayer(roomName, botUid, "bot-removed");
+    debtLedger.cancelDebtForPlayer(roomName, botUid, "bot-removed");
 
-    // Pass turn to next player if the bot was active
+    // Pass turn to next player if the bot was active. Compute the next player
+    // from the remaining list because the removed bot can no longer be indexed.
     const botPlayer = room.players.find((p) => p.uid === botUid);
-    if (botPlayer && botPlayer.isActive && room.status === "in-game") {
-      passBotTurn(roomName, botUid);
+    const botWasActive = !!(botPlayer && botPlayer.isActive && room.status === "in-game");
+    const removedIndex = room.players.findIndex((p) => p.uid === botUid);
+    room.players = room.players.filter((p) => p.uid !== botUid);
+
+    if (botWasActive && room.players.length > 0 && room.status === "in-game") {
+      let nextIndex = removedIndex >= 0 ? removedIndex % room.players.length : 0;
+      let loops = 0;
+      while ((room.players[nextIndex]?.surrendered || room.players[nextIndex]?.bankrupt || room.players[nextIndex]?.disconnected) && loops < room.players.length) {
+        nextIndex = (nextIndex + 1) % room.players.length;
+        loops++;
+      }
+      if (!room.players[nextIndex]?.surrendered && !room.players[nextIndex]?.bankrupt && !room.players[nextIndex]?.disconnected) {
+        room.players = room.players.map((p, i) => ({
+          ...p,
+          isActive: i === nextIndex,
+        }));
+        room.lastTurnTimestamp = Date.now();
+        io.to(roomName).emit("next-turn", {
+          nextPlayerUid: room.players[nextIndex].uid,
+          nextPlayerIndex: nextIndex,
+          lastTurnTimestamp: room.lastTurnTimestamp,
+          turnDuration: room.players[nextIndex].disconnected ? 10 : 30,
+          serverTime: Date.now(),
+        });
+      }
     }
 
-    room.players = room.players.filter((p) => p.uid !== botUid);
-    io.to(roomName).emit("update-rooms", rooms);
+    emitRoomUpdate(roomName);
     
     // Check if the game needs to end after bot removal
     if (room.status === "in-game") {
@@ -1031,11 +1226,53 @@ io.on("connection", (socket) => {
     const room = rooms[roomName];
     if (!room) return;
 
+    // Bankrupt/surrendered former players are viewers; keep them in the room
+    // while the game runs, but allow an explicit exit without touching turn or
+    // bankruptcy settlement again.
+
+    // Pure viewers may leave the room through the normal exit path, but may
+    // never be promoted or touch any player state.
+    const leaveParticipant = resolveRoomParticipant(room, socket.data.uid);
+    if (
+      leaveParticipant.player &&
+      (leaveParticipant.player.bankrupt || leaveParticipant.player.surrendered)
+    ) {
+      if (claimedUid !== undefined && claimedUid !== null && claimedUid !== socket.data.uid) {
+        socket.emit("error", "You can only act for your own player");
+        return;
+      }
+      if (room.status === "in-game") {
+        leaveParticipant.player.disconnected = true;
+        leaveParticipant.player.disconnectedAt = Date.now();
+        leaveParticipant.player.socketId = "";
+      } else {
+        room.players = room.players.filter((p) => p.uid !== socket.data.uid);
+      }
+      socket.leave(roomName);
+      emitRooms();
+      return;
+    }
+    if (leaveParticipant.role === "VIEWER" && leaveParticipant.viewer) {
+      if (claimedUid !== undefined && claimedUid !== null && claimedUid !== socket.data.uid) {
+        socket.emit("error", "You can only act for your own player");
+        return;
+      }
+      room.viewers = (room.viewers || []).filter((v) => v.uid !== socket.data.uid);
+      socket.leave(roomName);
+      if (room.players.length === 0 && (room.viewers?.length || 0) === 0) {
+        cancelAuctionForRoomInstance(activeAuctions, roomName, room);
+        delete rooms[roomName];
+      }
+      emitRooms();
+      return;
+    }
+
     // M2a: a player may only leave the room as themselves; nobody can remove
-    // somebody else's player by naming their uid.
+    // somebody else's player by naming their uid. Viewers were already handled
+    // above; former players keep the existing leave/reconnect semantics.
     const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid);
     if (!auth.ok) {
-      if (auth.reason === "forbidden") socket.emit("error", "You can only act for your own player");
+      if (auth.reason === "forbidden" || auth.reason === "viewer" || auth.reason === "bankrupt-viewer") socket.emit("error", "You can only act for your own player");
       return;
     }
     const uid = auth.uid;
@@ -1056,30 +1293,22 @@ io.on("connection", (socket) => {
     // 2. OR remove them immediately if game is NOT in progress OR already finished
     if (leavingPlayer && room.status === "in-game") {
       console.log(`📡 ${leavingPlayer.name} left the room during game - marking as surrendered/disconnected`);
-      returnAssetsToBank(roomName, leavingPlayer);
-      leavingPlayer.surrendered = true;
-      leavingPlayer.disconnected = true;
-      leavingPlayer.isActive = false;
-      
-      // Check if this leaves only 1 active player
-      const activePlayers = room.players.filter(p => !p.surrendered && !p.bankrupt);
-      if (activePlayers.length === 1) {
-        const winner = activePlayers[0];
-        console.log(`🏆 Game ending in ${roomName} (player left)`);
-        endGame(roomName, winner, "last-standing");
-      } else if (leavingPlayer.uid === room.players.find(p => p.isActive)?.uid) {
-        // If it was their turn, pass it handled by next-turn logic/interval
-      }
+      // Cancels any pending draw/deferred auto-draw/debt lock for the leaver,
+      // returns assets, and hands off the turn whenever the leaver was active
+      // (including the deferred auto-draw lock window).
+      clearPendingDecisionForParticipant(roomName, room, uid, "player-left");
+      cardTurnService.leaveGame(roomName, uid);
     } else {
       // Pre-game or post-game (finished): actually remove them
       // This is crucial for cleanup after game ends
       console.log(`📡 ${leavingPlayer?.name || uid} left room ${roomName} (${room.status}) - removing from player list`);
       room.players = room.players.filter((p) => p.uid !== uid);
       
-      // Delete room when empty
-      if (room.players.length === 0) {
+      // Delete room when no players or viewers remain
+      if (room.players.length === 0 && (room.viewers?.length || 0) === 0) {
+        cancelAuctionForRoomInstance(activeAuctions, roomName, room);
         delete rooms[roomName];
-        console.log(`🗑️ Room "${roomName}" deleted - no players left`);
+        console.log(`🗑️ Room "${roomName}" deleted - no participants left`);
       }
     }
 
@@ -1102,9 +1331,9 @@ io.on("connection", (socket) => {
     }
 
     // M2a: only the owner may surrender their own player.
-    const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid);
+    const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid, room);
     if (!auth.ok) {
-      if (auth.reason === "forbidden") socket.emit("error", "You can only act for your own player");
+      if (auth.reason === "forbidden" || auth.reason === "viewer" || auth.reason === "bankrupt-viewer") socket.emit("error", "You can only act for your own player");
       return;
     }
     const uid = auth.uid;
@@ -1115,57 +1344,16 @@ io.on("connection", (socket) => {
       return;
     }
 
-    // Return all assets to bank before surrendering
-    returnAssetsToBank(roomName, player);
-
-    // Mark player as surrendered
-    player.surrendered = true;
-    player.isActive = false;
-
     console.log(`🏳️ ${player.name} surrendered in ${roomName}`);
 
-    // Broadcast surrender to all players
-    io.to(roomName).emit("player-surrendered", {
-      uid: player.uid,
-      name: player.name,
-      message: `${player.name} has surrendered and is now watching`,
-    });
-
-    // Check if game should end
-    const winCheck = checkWinCondition(roomName);
-    if (winCheck.hasWinner && winCheck.winner) {
-      console.log(`🏆 Game ending in ${roomName} (surrender)`);
-      endGame(roomName, winCheck.winner, "last-standing");
-    } else {
-      // Pass turn to next active player if current player surrendered
-      const currentIndex = room.players.findIndex((p) => p.uid === uid);
-      let nextIndex = (currentIndex + 1) % room.players.length;
-      
-      // Find next non-surrendered/non-bankrupt/non-disconnected player
-      let loops = 0;
-      while ((room.players[nextIndex]?.surrendered || room.players[nextIndex]?.bankrupt || room.players[nextIndex]?.disconnected) && loops < room.players.length) {
-        nextIndex = (nextIndex + 1) % room.players.length;
-        loops++;
-      }
-      
-      if (!room.players[nextIndex]?.surrendered && !room.players[nextIndex]?.bankrupt && !room.players[nextIndex]?.disconnected) {
-        room.players = room.players.map((p, i) => ({
-          ...p,
-          isActive: i === nextIndex,
-        }));
-        
-        // Emit explicit next-turn event for reliable turn synchronization
-        room.lastTurnTimestamp = Date.now();
-        io.to(roomName).emit("next-turn", {
-          nextPlayerUid: room.players[nextIndex].uid,
-          nextPlayerIndex: nextIndex,
-          lastTurnTimestamp: room.lastTurnTimestamp,
-          turnDuration: room.players[nextIndex].disconnected ? 10 : 30,
-          serverTime: Date.now(),
-        });
-      }
-      
-      io.to(roomName).emit("update-rooms", rooms);
+    // Cancels only this player's pending draw/deferred/debt state. A non-active
+    // player surrendering during someone else's pending draw leaves the active
+    // player's pending draw and turn untouched; an active surrender hands off
+    // exactly one turn.
+    clearPendingDecisionForParticipant(roomName, room, uid, "player-surrendered");
+    const result = cardTurnService.surrender(roomName, uid);
+    if (!result.ok) {
+      socket.emit("error", "Cannot surrender right now");
     }
   });
 
@@ -1227,6 +1415,10 @@ io.on("connection", (socket) => {
       return;
     }
 
+    cancelAuctionForRoomInstance(activeAuctions, roomName, room);
+    propertyDecisionService.clearRoom(room);
+    cardDraw.invalidateRoom(roomName, "room-deleted");
+    debtLedger.cancelDebt(roomName, "room-deleted");
     delete rooms[roomName];
     emitRooms();
   });
@@ -1237,7 +1429,7 @@ io.on("connection", (socket) => {
   socket.on("animation-complete", ({ roomName, uid: claimedUid }) => {
     const room = rooms[roomName];
     if (!room) return;
-    const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid);
+    const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid, room);
     if (!auth.ok) return;
 
     if (!animatingPlayers[roomName]) {
@@ -1251,7 +1443,7 @@ io.on("connection", (socket) => {
   socket.on("animation-start", ({ roomName, uid: claimedUid }) => {
     const room = rooms[roomName];
     if (!room) return;
-    const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid);
+    const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid, room);
     if (!auth.ok) return;
 
     if (!animatingPlayers[roomName]) {
@@ -1262,70 +1454,36 @@ io.on("connection", (socket) => {
   });
 
 // ================= Pay Debt =================
-socket.on("pay-debt", ({ roomName, uid: claimedUid, ownerUid, amount, propertyIndex }) => {
+socket.on("pay-debt", ({ roomName, uid: claimedUid, ownerUid, amount, propertyIndex, debtId }) => {
   const room = rooms[roomName];
   if (!room || room.status !== "in-game") return;
 
   // M2a: debt is paid from one's own wallet only.
-  const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid);
+  const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid, room);
   if (!auth.ok) {
-    if (auth.reason === "forbidden") socket.emit("error", "You can only act for your own player");
+    if (auth.reason === "forbidden" || auth.reason === "viewer" || auth.reason === "bankrupt-viewer") socket.emit("error", "You can only act for your own player");
     return;
   }
   const uid = auth.uid;
 
   const player = room.players.find((p) => p.uid === uid);
-  const owner = room.players.find((p) => p.uid === ownerUid);
-  if (!player || !owner) return;
+  if (!player) return;
 
-  if (player.money >= amount) {
-    player.money -= amount;
-    owner.money += amount;
-
-    broadcastToRoom(roomName, "debt-paid", {
-      fromUid: uid,
-      toUid: ownerUid,
-      amount,
-      propertyIndex,
-    });
-
-    // Pass turn
-    const currentIndex = room.players.findIndex((p) => p.uid === uid);
-    let nextIndex = (currentIndex + 1) % room.players.length;
-    let loops = 0;
-    while ((room.players[nextIndex]?.surrendered || room.players[nextIndex]?.bankrupt) && loops < room.players.length) {
-      nextIndex = (nextIndex + 1) % room.players.length;
-      loops++;
-    }
-
-    room.players = room.players.map((p, i) => ({
-      ...p,
-      isActive: i === nextIndex,
-    }));
-
-    // Emit explicit next-turn event for reliable turn synchronization
-    room.lastTurnTimestamp = Date.now();
-    broadcastToRoom(roomName, "next-turn", {
-      nextPlayerUid: room.players[nextIndex].uid,
-      nextPlayerIndex: nextIndex,
-      lastTurnTimestamp: room.lastTurnTimestamp,
-      turnDuration: room.players[nextIndex].disconnected ? 10 : 30,
-      serverTime: Date.now(),
-    });
-
-    emitRooms();
-  }
+  // Only the authoritative pending debt record can be paid. Card-sourced debt
+  // completes the already-locked card turn once; normal dice debt passes once.
+  // Duplicate/stale pay-debt requests are rejected without advancing a turn.
+  cardTurnService.payDebt(roomName, uid, ownerUid, amount, propertyIndex, debtId);
 });
 
 // ================= Declare Bankruptcy =================
-socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, debtAmount }) => {
+socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, debtAmount, debtId }) => {
   const room = rooms[roomName];
   if (!room) return;
 
   // M2a: only the owner may declare their own bankruptcy.
-  const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid);
+  const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid, room);
   if (!auth.ok) {
-    if (auth.reason === "forbidden") socket.emit("error", "You can only act for your own player");
+    if (auth.reason === "forbidden" || auth.reason === "viewer" || auth.reason === "bankrupt-viewer") socket.emit("error", "You can only act for your own player");
     return;
   }
   const uid = auth.uid;
@@ -1338,15 +1496,44 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
   }
 
   const player = room.players.find((p) => p.uid === uid);
-  const owner = room.players.find((p) => p.uid === ownerUid);
   if (!player) return;
+
+  // If this bankruptcy is resolving a force-sell debt, the request must still
+  // match the authoritative debt amount. Capture active/card state before we
+  // clear it so non-active bankruptcy never touches another player's pending
+  // draw or active turn.
+  const pendingDebt = debtLedger.getDebtForPlayer(roomName, uid);
+  if (pendingDebt) {
+    if (typeof debtId !== "string" || debtId.length === 0 || debtId !== pendingDebt.id) {
+      socket.emit("error", "Debt id does not match the pending debt");
+      return;
+    }
+    if (pendingDebt.totalRent !== Number(debtAmount)) {
+      socket.emit("error", "Debt amount does not match the pending debt");
+      return;
+    }
+  }
+  // The creditor/recipient is derived from the server's pending debt record.
+  // A client-supplied ownerUid is never trusted for payment or broadcast.
+  const creditor = resolveBankruptcyCreditor(pendingDebt, ownerUid, room.players);
+  if (!creditor.ok) {
+    socket.emit("error", "Creditor does not match the pending debt");
+    return;
+  }
+  const owner = creditor.owner;
+  const authoritativeOwnerUid = creditor.ownerUid;
+  const authoritativeDebtAmount = pendingDebt ? pendingDebt.totalRent : Number(debtAmount);
+  const wasActive = player.isActive === true;
+  clearPendingDecisionForParticipant(roomName, room, uid, "player-bankrupt");
+  cardTurnService.cancelPlayerCardState(roomName, uid, 'player-bankrupt');
 
   // H-04: money split comes from a tested helper so the "paid twice" regression
   // cannot come back unnoticed.
-  const { paidAmount: amountPaid, remainingDebt } = settleBankruptcy(player.money, debtAmount);
+  const { paidAmount: amountPaid, remainingDebt } = settleBankruptcy(player.money, authoritativeDebtAmount);
   player.money = 0;
   player.bankrupt = true;
   player.isActive = false;
+  player.inCardDraw = false;
 
   if (owner) {
     owner.money += amountPaid;
@@ -1359,7 +1546,7 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
     name: player.name,
     debtAmount: remainingDebt,
     paidAmount: amountPaid,
-    ownerUid,
+    ownerUid: authoritativeOwnerUid,
     ownerName: owner?.name,
   });
 
@@ -1367,28 +1554,18 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
   if (winCheck.hasWinner && winCheck.winner) {
     endGame(roomName, winCheck.winner, "last-standing");
   } else {
-    // Pass turn
-    const currentIndex = room.players.findIndex((p) => p.uid === uid);
-    const nextIndex = findNextTurnIndex(room.players, currentIndex);
-
-    if (nextIndex !== null) {
-      room.players = room.players.map((p, i) => ({
-        ...p,
-        isActive: i === nextIndex,
-      }));
-
-      // Emit explicit next-turn event for reliable turn synchronization
-      room.lastTurnTimestamp = Date.now();
-      broadcastToRoom(roomName, "next-turn", {
-        nextPlayerUid: room.players[nextIndex].uid,
-        nextPlayerIndex: nextIndex,
-        lastTurnTimestamp: room.lastTurnTimestamp,
-        turnDuration: room.players[nextIndex].disconnected ? 10 : 30,
-        serverTime: Date.now(),
-      });
+    // Only an active player's bankruptcy ends their own turn. A non-active
+    // player's bankruptcy during another player's pending draw must leave the
+    // active turn and pending draw completely untouched.
+    const turnPassed = cardTurnService.finalizePlayerTurnExit(
+      roomName,
+      uid,
+      wasActive,
+      'player-bankrupt',
+    );
+    if (!turnPassed) {
+      emitRoomUpdate(roomName);
     }
-
-    emitRooms();
   }
 });
 
@@ -1426,6 +1603,13 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
       );
       return;
     }
+
+    // Advance the room's card-draw epoch synchronously so any old timer/callback
+    // from a previous game in this room name cannot resolve or complete a draw
+    // for the new game, even while the async start work below is running.
+    cardDraw.invalidateRoom(roomName, "game-start");
+    debtLedger.cancelDebt(roomName, "game-start");
+    cancelAuctionForRoom(activeAuctions, roomName);
 
     try {
     // Apply game rules if provided (with server-side validation)
@@ -1522,19 +1706,33 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
           return;
         }
         const newBalance = originalBalance - coinsCost;
-        // Emit dialog notification to each player individually
-        io.to(p?.socketId || roomName).emit("coin-deduction-dialog", {
-          playerName: entry.name,
-          originalBalance,
-          deductedAmount: coinsCost,
-          newBalance,
-          message: `💰 ${entry.name} မှ မူလ ${originalBalance} coins မှ ${coinsCost} coins နှုတ်ယူခြင်း\nကျန်ရှိ ${newBalance} coins`,
-        });
+        // Emit dialog notification to each player individually.
+        if (p) {
+          emitPrivateParticipant(room, p.uid, "coin-deduction-dialog", {
+            playerName: entry.name,
+            originalBalance,
+            deductedAmount: coinsCost,
+            newBalance,
+            message: `💰 ${entry.name} မှ မူလ ${originalBalance} coins မှ ${coinsCost} coins နှုတ်ယူခြင်း\nကျန်ရှိ ${newBalance} coins`,
+          });
+        }
       }
       broadcastToRoom(roomName, "coins-deducted", { amount: coinsCost });
     }
 
     const startingMoney = room.gameRules?.startingMoney ?? 1500;
+
+    // Clear any stale pending card/debt state from a previous run of this room
+    // name and make sure every player starts the new game unlocked.
+    cardDraw.invalidateRoom(roomName, "game-start");
+    debtLedger.cancelDebt(roomName, "game-start");
+    cancelAuctionForRoom(activeAuctions, roomName);
+    propertyDecisionService.clearRoom(room);
+    room.pendingTradeOffers = {};
+    room.pendingCardOffers = {};
+    for (const p of room.players) {
+      p.inCardDraw = false;
+    }
 
     room.status = "in-game";
     room.gameStartTime = Date.now();
@@ -1587,7 +1785,7 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
       serverTime: Date.now(),
     });
 
-    io.to(roomName).emit("update-rooms", rooms);
+    emitRoomUpdate(roomName);
     console.log(`\ud83c\udfae Game started in ${roomName} with ${room.players.length} players (Starting money: ${startingMoney}, Entry fee: ${coinsCost})`);
     console.log(`\ud83c\udfc6 Player wins loaded:`, room.players.map(p => `${p.name}: ${p.wins}`).join(', '));
     } finally {
@@ -1606,9 +1804,9 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
 
     // M2a: the payload uid is checked against the authenticated socket; a
     // client may only roll for its own player.
-    const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid);
+    const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid, room);
     if (!auth.ok) {
-      if (auth.reason === "forbidden") socket.emit("error", "You can only act for your own player");
+      if (auth.reason === "forbidden" || auth.reason === "viewer" || auth.reason === "bankrupt-viewer") socket.emit("error", "You can only act for your own player");
       return;
     }
     const uid = auth.uid;
@@ -1621,6 +1819,24 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
     const turn = verifyActiveTurn(uid, room.players);
     if (!turn.ok) {
       if (turn.reason === "not-active") socket.emit("error", "It is not your turn");
+      return;
+    }
+
+    if (propertyDecisionService.hasPendingForPlayer(room, uid)) {
+      socket.emit("error", "Resolve the property purchase decision before rolling again");
+      return;
+    }
+
+    // A player with a pending Chance/Community Chest draw (or a deferred
+    // auto-draw display lock / pending card-debt lock) must finish that workflow
+    // before rolling again.
+    if (
+      cardDraw.hasPendingDraw(roomName, uid) ||
+      cardDraw.hasBlockingTurnState(roomName, uid) ||
+      debtLedger.hasDebt(roomName, uid) ||
+      turn.player?.inCardDraw
+    ) {
+      socket.emit("error", "Please finish drawing your card first");
       return;
     }
 
@@ -1671,7 +1887,7 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
           nextPlayerUid: uid, // Still current player's turn until they decide
         });
         
-        io.to(roomName).emit("update-rooms", rooms);
+        emitRoomUpdate(roomName);
         return; // Stop here, wait for player decision
       } else {
         // No jail card, send to jail immediately
@@ -1705,11 +1921,7 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
 
     // Check if player lands on Chance/Community Chest
     if (chancePositions.includes(player.position)) {
-      player.inCardDraw = true;
-      io.to(roomName).emit("before-draw", {
-        type: "chance",
-        uid: player.uid,
-      });
+      cardDraw.beginDraw(roomName, player.uid, "chance");
 
       // Emit move result but keep current player active
       io.to(roomName).emit("move-result", {
@@ -1720,16 +1932,12 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
         nextPlayerUid: uid, // Still current player's turn
       });
 
-      io.to(roomName).emit("update-rooms", rooms);
+      emitRoomUpdate(roomName);
       return; // Stop here, do not pass turn
     }
 
     if (communityPositions.includes(player.position)) {
-      player.inCardDraw = true;
-      io.to(roomName).emit("before-draw", {
-        type: "community",
-        uid: player.uid,
-      });
+      cardDraw.beginDraw(roomName, player.uid, "community");
 
       // Emit move result but keep current player active
       io.to(roomName).emit("move-result", {
@@ -1740,7 +1948,7 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
         nextPlayerUid: uid, // Still current player's turn
       });
 
-      io.to(roomName).emit("update-rooms", rooms);
+      emitRoomUpdate(roomName);
       return; // Stop here, do not pass turn
     }
 
@@ -1752,83 +1960,40 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
     if (rentResult.owner && rentResult.owner.uid !== player.uid && rentResult.rentAmount > 0) {
       // Check if player has enough money
       if (player.money < rentResult.rentAmount) {
-        // Player cannot pay full rent - check if they have assets to sell
-        const hasProperties = player.inventory.properties.length > 0;
-        const totalPropertiesValue = player.inventory.properties.reduce((sum: number, propIdx: number) => {
-          const propInfo = propertyRentData[propIdx];
-          let origPrice = 0;
-          if (propIdx <= 10) origPrice = propIdx * 20;
-          else if (propIdx <= 20) origPrice = propIdx * 15;
-          else if (propIdx <= 30) origPrice = propIdx * 12;
-          else origPrice = propIdx * 10;
-          return sum + Math.floor(origPrice / 2); // Sell price is half
-        }, 0);
+        // Human player always enters a server-authoritative pending debt state.
+        // 60s if they can sell at least one unbuilt property now, otherwise 10s.
+        // The deadline is fixed at creation and is never extended by selling.
+        const sellablePropertyCount = countSellableProperties(player, propertyBuildings[roomName]);
+        console.log(`🏦 ${player.name} needs to pay Ks ${rentResult.rentAmount} rent (has Ks ${player.money}, sellable properties: ${sellablePropertyCount})`);
+        const debt = debtLedger.openDebt({
+          roomName,
+          uid: player.uid,
+          ownerUid: rentResult.owner.uid,
+          totalRent: rentResult.rentAmount,
+          propertyIndex: player.position,
+          source: "dice",
+          hasHotel: rentResult.hasHotel,
+          hasMonopoly: rentResult.hasMonopoly,
+          sellablePropertyCount,
+        });
         
-        const canPayBySelling = totalPropertiesValue >= (rentResult.rentAmount - player.money);
+        emitForceSellRequiredToPlayer(
+          roomName,
+          player.uid,
+          buildForceSellRequiredPayload(debt, player.money),
+        );
         
-        if (hasProperties && canPayBySelling) {
-          // Player has properties to sell - emit force-sell event
-          console.log(`🏦 ${player.name} needs to sell properties to pay Ks ${rentResult.rentAmount} rent (has Ks ${player.money})`);
-          
-          io.to(roomName).emit("force-sell-required", {
-            uid: player.uid,
-            debtAmount: rentResult.rentAmount - player.money,
-            totalRent: rentResult.rentAmount,
-            ownerUid: rentResult.owner.uid,
-            propertyIndex: player.position,
-            hasHotel: rentResult.hasHotel,
-            hasMonopoly: rentResult.hasMonopoly,
-          });
-          
-          // DON'T pass turn - player must sell properties first
-          io.to(roomName).emit("move-result", {
-            uid,
-            from: oldPos,
-            to: player.position,
-            money: player.money,
-            nextPlayerUid: uid, // Stay on current player
-          });
-          
-          io.to(roomName).emit("update-rooms", rooms);
-          return; // Stop here - wait for player to sell
-        } else {
-          // Player has no properties or not enough - go bankrupt
-          const amountPaid = player.money;
-          player.money = 0;
-          player.bankrupt = true;
-          rentResult.owner.money += amountPaid;
-          
-          console.log(`💀 ${player.name} is BANKRUPT! Couldn't pay Ks ${rentResult.rentAmount}, paid Ks ${amountPaid}`);
-          
-          io.to(roomName).emit("player-bankrupt", {
-            uid: player.uid,
-            name: player.name,
-            debtAmount: rentResult.rentAmount - amountPaid,
-            paidAmount: amountPaid,
-            ownerUid: rentResult.owner.uid,
-            ownerName: rentResult.owner.name,
-          });
-          
-          io.to(roomName).emit("rent-paid", {
-            fromUid: player.uid,
-            toUid: rentResult.owner.uid,
-            propertyIndex: player.position,
-            amount: amountPaid,
-            hasHotel: rentResult.hasHotel,
-            hasMonopoly: rentResult.hasMonopoly,
-            isPartial: true,
-            isBankruptcy: true,
-            baseRent: rentResult.baseRent,
-            buildingLevel: rentResult.buildingLevel,
-            houseCount: rentResult.houseCount,
-          });
-          
-          // Check for winner
-          const winCheck = checkWinCondition(roomName);
-          if (winCheck.hasWinner && winCheck.winner) {
-            endGame(roomName, winCheck.winner, "last-standing");
-          }
-        }
+        // DON'T pass turn - player must sell properties / pay / declare bankruptcy
+        io.to(roomName).emit("move-result", {
+          uid,
+          from: oldPos,
+          to: player.position,
+          money: player.money,
+          nextPlayerUid: uid, // Stay on current player
+        });
+        
+        emitRoomUpdate(roomName);
+        return; // Stop here - wait for player to resolve the debt
       } else {
         // Pay full rent
         player.money -= rentResult.rentAmount;
@@ -1849,6 +2014,27 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
           houseCount: rentResult.houseCount,
         });
       }
+    }
+
+    // Human landed on an unowned, purchasable property: keep the active turn
+    // until the purchase/auction decision is resolved by the server.
+    if (
+      propertyDecisionService.canPause(room, player, player.position, {
+        pendingDebt: debtLedger.hasDebt(roomName),
+        pendingCard: cardDraw.hasBlockingTurnState(roomName),
+      })
+    ) {
+      propertyDecisionService.recordPurchase(room, uid, player.position);
+      room.lastTurnTimestamp = Date.now();
+      io.to(roomName).emit("move-result", {
+        uid,
+        from: oldPos,
+        to: player.position,
+        money: player.money,
+        nextPlayerUid: uid,
+      });
+      emitRoomUpdate(roomName);
+      return;
     }
 
     // Pass turn to next player (ONLY if not drawing a card)
@@ -1885,120 +2071,62 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
     });
 
     // Broadcast updated state
-    io.to(roomName).emit("update-rooms", rooms);
+    emitRoomUpdate(roomName);
   });
 
   // ၁။ Socket Listeners တွေကို အပြင်မှာ တစ်ခါပဲ ထားပါ
   // M2a (H-3): drawing from a deck is a state-changing action, so the drawer must
   // own the player. `uid` used to come from the payload, letting anyone draw cards
   // (and consume deck entries) for another player.
-  socket.on("show-card-effect", ({ roomName, uid: claimedUid }) => {
+  socket.on("show-card-effect", ({ roomName, uid: claimedUid, deckType, pendingDrawId }) => {
     const room = rooms[roomName];
     if (!room) return;
 
-    const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid);
+    const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid, room);
     if (!auth.ok) {
-      if (auth.reason === "forbidden") socket.emit("error", "You can only draw cards for your own player");
+      if (auth.reason === "forbidden" || auth.reason === "viewer" || auth.reason === "bankrupt-viewer") socket.emit("error", "You can only draw cards for your own player");
       return;
     }
     const uid = auth.uid;
 
-    const player = room.players.find((p) => p.uid === uid);
-
-    if (!player) return;
-
-    // ကစားသမား ရောက်နေတဲ့ နေရာပေါ် မူတည်ပြီး ဘယ် Deck သုံးမလဲ ဆုံးဖြတ်မယ်
-    let cardId;
-    let type;
-    const chancePositions = [7, 22, 36];
-    const communityPositions = [2, 17, 33];
-    if (chancePositions.includes(player.position)) {
-      cardId = drawCard(chanceDeck);
-      // cardId = 7;
-      type = "chance";
-
-      console.log(player);
-    } else if (communityPositions.includes(player.position)) {
-      cardId = drawCard(communityDeck);
-      // cardId=5;
-      type = "community";
-
-      console.log(player);
-    }
-
-    if (cardId !== undefined) {
-      io.to(roomName).emit("draw-card", { type, uid, cardId });
+    const result = cardDraw.handleManualDraw(roomName, uid, deckType, pendingDrawId);
+    if (!result.ok) {
+      if (result.reason === "forbidden" || result.reason === "not-active") {
+        socket.emit("error", "It is not your turn or you cannot draw this card");
+      } else if (result.reason === "wrong-deck") {
+        socket.emit("error", "Card deck does not match the pending draw");
+      } else if (result.reason === "no-pending-draw" || result.reason === "already-drawn" || result.reason === "stale-draw" || result.reason === "missing-pending-id") {
+        socket.emit("error", "No pending card draw is available");
+      }
+      return;
     }
   });
 
   // client ဘက်က chance နဲ့ community card ကိုရရှိကြောင်း စောင့်ကြည့်ပြီးမှ applyCardEffect ကိုလုပ်မယ်
-  socket.on("confirm-card-effect", ({ roomName, uid: claimedUid, deckType, cardId }) => {
+  socket.on("confirm-card-effect", ({ roomName, uid: claimedUid, deckType, cardId, pendingDrawId }) => {
     // M2a: a card effect may only be applied to the caller's own player.
     const roomBefore = rooms[roomName];
     if (!roomBefore) return;
-    const auth = authorizePlayerAction(socket.data.uid, roomBefore.players, claimedUid);
+    const auth = authorizePlayerAction(socket.data.uid, roomBefore.players, claimedUid, roomBefore);
     if (!auth.ok) {
-      if (auth.reason === "forbidden") socket.emit("error", "You can only act for your own player");
+      if (auth.reason === "forbidden" || auth.reason === "viewer" || auth.reason === "bankrupt-viewer") socket.emit("error", "You can only act for your own player");
       return;
     }
     const uid = auth.uid;
 
     console.log(`🎴 confirm-card-effect received: ${deckType} card ${cardId} for uid ${uid}`);
 
-    applyCardEffect(roomName, uid, deckType, cardId);
-
-    const room = rooms[roomName];
-    if (!room) {
-      console.log(`❌ Room ${roomName} not found in confirm-card-effect`);
+    const result = cardDraw.handleConfirm(roomName, uid, deckType, cardId, pendingDrawId);
+    if (!result.ok) {
+      if (result.reason === "forbidden" || result.reason === "not-active") {
+        socket.emit("error", "It is not your turn or you cannot confirm this card");
+      } else if (result.reason === "wrong-deck" || result.reason === "wrong-card") {
+        socket.emit("error", "Card confirmation does not match the drawn card");
+      } else if (result.reason === "no-pending-draw" || result.reason === "already-confirmed" || result.reason === "stale-draw" || result.reason === "not-drawn" || result.reason === "missing-pending-id") {
+        socket.emit("error", "No drawn card is waiting for confirmation");
+      }
       return;
     }
-    
-    const player = room.players.find((p) => p.uid === uid);
-    console.log(`👤 Player after applyCardEffect: ${player?.name}, inCardDraw: ${player?.inCardDraw}`);
-
-    // If the effect triggered another draw (e.g. Chance 8 -> Community Chest),
-    // do NOT pass the turn yet.
-    if (player && player.inCardDraw) {
-      console.log(`⏹️ Turn NOT passing - player still in card draw`);
-      return;
-    }
-
-    //Now that the effect (like moving to yangon) is applied,
-    //we can broadcast the new postion and pass the turn to the next player
-    const currentIndex = room.players.findIndex((p) => p.uid === uid);
-    console.log(`🔄 Passing turn from player at index ${currentIndex} (uid: ${uid})`);
-    
-    // Find next non-surrendered/non-bankrupt player
-    let nextIndex = (currentIndex + 1) % room.players.length;
-    let loops = 0;
-    while ((room.players[nextIndex]?.surrendered || room.players[nextIndex]?.bankrupt) && loops < room.players.length) {
-      nextIndex = (nextIndex + 1) % room.players.length;
-      loops++;
-    }
-    
-    console.log(`🎯 Next player index: ${nextIndex}, uid: ${room.players[nextIndex]?.uid}, name: ${room.players[nextIndex]?.name}`);
-    
-    room.players = room.players.map((p, i) => ({
-      ...p,
-      isActive: i === nextIndex,
-    }));
-    
-    // Verify the active flags
-    const activePlayers = room.players.filter(p => p.isActive);
-    console.log(`✅ Active players count: ${activePlayers.length}, active uid: ${activePlayers[0]?.uid}`);
-    
-    // Emit explicit next-turn event for reliable turn synchronization
-    room.lastTurnTimestamp = Date.now(); // Update timer for next player
-    io.to(roomName).emit("next-turn", {
-      nextPlayerUid: room.players[nextIndex].uid,
-      nextPlayerIndex: nextIndex,
-      lastTurnTimestamp: room.lastTurnTimestamp,
-      turnDuration: room.players[nextIndex].disconnected ? 10 : 30,
-      serverTime: Date.now(),
-    });
-    
-    io.to(roomName).emit("update-rooms", rooms);
-    console.log(`📤 Emitted next-turn and update-rooms for room ${roomName}`);
   });
 
   // ================= Buy Property =================
@@ -2007,12 +2135,46 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
     if (!room) return;
 
     // M2a: buyer identity comes from the socket, never from the payload.
-    const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid);
+    const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid, room);
     if (!auth.ok) {
-      if (auth.reason === "forbidden") socket.emit("error", "You can only act for your own player");
+      if (auth.reason === "forbidden" || auth.reason === "viewer" || auth.reason === "bankrupt-viewer") socket.emit("error", "You can only act for your own player");
       return;
     }
     const uid = auth.uid;
+
+    const purchaseMessages: Record<string, string> = {
+      "no-pending-property-decision": "No pending property purchase for this player",
+      "pending-auction": "An auction is already in progress for this property",
+      "pending-decision-mismatch": "This property decision does not match your pending purchase",
+      "game-not-in-progress": "Cannot buy property - game not in progress",
+      "not-active-player": "You can only act for your own player",
+      "not-your-turn": "It is not your turn",
+      "action-locked": "Finish resolving the pending card or debt first",
+      "invalid-property": "Invalid property",
+      "not-on-property": "You can only buy the property you are currently on",
+      "already-owned": "Property already owned",
+      "insufficient-funds": "Not enough money",
+    };
+    const failPurchase = (reason: string | undefined) => {
+      const message = (reason && purchaseMessages[reason]) || "Action not allowed";
+      socket.emit("error", message);
+      socket.emit("property-purchase-failed", {
+        uid,
+        propertyIndex,
+        reason: reason || "purchase-failed",
+        message,
+      });
+      emitRoomUpdate(roomName);
+    };
+
+    // The decision must belong to this authenticated player and this exact
+    // property. A duplicate or stale request cannot charge twice or consume a
+    // newer pending decision.
+    const pendingValidation = propertyDecisionService.validatePurchase(room, uid, propertyIndex);
+    if (!pendingValidation.ok) {
+      failPurchase(pendingValidation.reason);
+      return;
+    }
 
     // Initialize pending purchases for this room if not exists
     if (!pendingPurchases[roomName]) {
@@ -2021,96 +2183,49 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
 
     // Check if property is already being purchased (race condition protection)
     if (pendingPurchases[roomName].has(propertyIndex)) {
-      socket.emit("error", "Property purchase is already in progress");
+      failPurchase("purchase-in-progress");
       return;
     }
 
-    // Check if property is already owned (double-check on server)
-    const isAlreadyOwned = room.players.some((p) =>
-      p.inventory.properties.includes(propertyIndex)
-    );
-    if (isAlreadyOwned) {
-      socket.emit("error", "Property already owned");
-      return;
-    }
-
-    // Server-authoritative price: use propertyRentData instead of client-sent price
-    const propertyData = propertyRentData[propertyIndex];
-    if (!propertyData) {
-      socket.emit("error", "Invalid property");
-      return;
-    }
-    const serverPrice = propertyData.originalPrice;
-
-    const player = room.players.find((p) => p.uid === uid);
-    if (!player) return;
-
-    // Check if player has enough money (using server-authoritative price)
-    if (player.money < serverPrice) {
-      socket.emit("error", "Not enough money");
-      return;
-    }
-
-    // Add to pending purchases to prevent race conditions
+    // Authoritative validation/price: in-game, active turn, correct board cell,
+    // unowned/property data, no pending card/debt lock, server price and funds.
+    const propertyLocks = {
+      pendingDebt: debtLedger.hasDebt(roomName),
+      pendingCard: cardDraw.hasBlockingTurnState(roomName),
+    };
     pendingPurchases[roomName].add(propertyIndex);
-
-    // Deduct money and add property to inventory
-    player.money -= serverPrice;
-    player.inventory.properties.push(propertyIndex);
-
-    console.log(`✅ Player ${player.name} bought property ${propertyIndex} for $${serverPrice}`);
-    console.log(`📦 Player inventory now:`, player.inventory);
-
-    // Remove from pending purchases after successful purchase
-    pendingPurchases[roomName].delete(propertyIndex);
-
-    // Broadcast to all players in the room
-    io.to(roomName).emit("property-bought", {
-      uid,
-      propertyIndex,
-      price: serverPrice,
-    });
-
-    // Update room state - include full room data with inventory
-    console.log(`📤 Broadcasting room update for ${roomName}`);
-    console.log(`📦 Player ${player.name} inventory:`, JSON.stringify(player.inventory));
-    io.to(roomName).emit("update-rooms", rooms);
-
-    // Pass turn to next player
-    const currentIndex = room.players.findIndex((p) => p.uid === uid);
-    
-    // Find next non-surrendered/non-bankrupt player
-    let nextIndex = (currentIndex + 1) % room.players.length;
-    let loops = 0;
-    while ((room.players[nextIndex]?.surrendered || room.players[nextIndex]?.bankrupt) && loops < room.players.length) {
-      nextIndex = (nextIndex + 1) % room.players.length;
-      loops++;
+    let purchase: any;
+    try {
+      purchase = propertyDecisionService.resolvePurchase({
+        roomName,
+        room,
+        uid,
+        propertyIndex,
+        locks: propertyLocks,
+      });
+    } finally {
+      pendingPurchases[roomName].delete(propertyIndex);
     }
-    
-    room.players = room.players.map((p, i) => ({
-      ...p,
-      isActive: i === nextIndex,
-    }));
 
-    // Emit explicit next-turn event for reliable turn synchronization
-    room.lastTurnTimestamp = Date.now(); // Update timer for next player
-    io.to(roomName).emit("next-turn", {
-      nextPlayerUid: room.players[nextIndex].uid,
-      nextPlayerIndex: nextIndex,
-      lastTurnTimestamp: room.lastTurnTimestamp,
-      turnDuration: room.players[nextIndex].disconnected ? 10 : 30,
-      serverTime: Date.now(),
-    });
+    if (!purchase.ok || !purchase.purchase || !purchase.purchase.player || purchase.purchase.price === undefined) {
+      // A failed purchase does not consume the pending decision; the player can
+      // still decline/auction it or resolve the blocking condition.
+      failPurchase(purchase.reason || purchase.purchase?.reason);
+      return;
+    }
 
+    const player = purchase.purchase.player;
+    const activePlayer = room.players.find((p: any) => p.isActive);
+    if (!purchase.advanced) {
+      emitRoomUpdate(roomName);
+    }
     io.to(roomName).emit("move-result", {
       uid,
       from: player.position,
       to: player.position,
       money: player.money,
-      nextPlayerUid: room.players[nextIndex].uid,
+      nextPlayerUid: activePlayer?.uid || uid,
     });
-
-    io.to(roomName).emit("update-rooms", rooms);
   });
 
   // ================= Build Hotel =================
@@ -2119,66 +2234,59 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
     if (!room) return;
 
     // M2a: only the owner may build for their own player.
-    const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid);
+    const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid, room);
     if (!auth.ok) {
-      if (auth.reason === "forbidden") socket.emit("error", "You can only act for your own player");
+      if (auth.reason === "forbidden" || auth.reason === "viewer" || auth.reason === "bankrupt-viewer") socket.emit("error", "You can only act for your own player");
       return;
     }
     const uid = auth.uid;
-
-    const player = room.players.find((p) => p.uid === uid);
-    if (!player) return;
-
-    // Check if player owns the property
-    if (!player.inventory.properties.includes(propertyIndex)) {
-      socket.emit("error", "You don't own this property");
-      return;
-    }
 
     // Initialize hotels for room if not exists
     if (!propertyBuildings[roomName]) {
       propertyBuildings[roomName] = {};
     }
 
-    // Check if hotel already exists (level 5)
-    if (propertyBuildings[roomName][propertyIndex] === 5) {
-      socket.emit("error", "Hotel already built on this property");
+    const build = applyBuildingAction({
+      room,
+      uid,
+      propertyIndex,
+      kind: "hotel",
+      buildings: propertyBuildings[roomName],
+      clientCost: cost,
+      locks: {
+        pendingDebt: debtLedger.hasDebt(roomName),
+        pendingCard: cardDraw.hasBlockingTurnState(roomName),
+      },
+    });
+    if (!build.ok || !build.player || build.cost === undefined) {
+      emitActionError(socket, build.reason, {
+        "game-not-in-progress": "Building is only allowed during a game",
+        "not-active-player": "You can only act for your own player",
+        "not-your-turn": "It is not your turn",
+        "action-locked": "Finish resolving the pending card or debt first",
+        "invalid-building": "Invalid building",
+        "invalid-property": "Cannot build hotel on this property",
+        "not-owner": "You don't own this property",
+        "no-monopoly": "You need monopoly to build hotel",
+        "hotel-already-built": "Hotel already built on this property",
+        "four-houses-required": "You need 4 houses before building a hotel",
+        "insufficient-funds": "Not enough money to build hotel",
+      });
       return;
     }
+    const player = build.player;
+    const authoritativeCost = build.cost;
 
-    // Check if player has enough money
-    if (player.money < cost) {
-      socket.emit("error", "Not enough money to build hotel");
-      return;
-    }
-
-    // Check if player has monopoly (required to build hotel)
-    const propertyInfo = propertyRentData[propertyIndex];
-    if (!propertyInfo) {
-      socket.emit("error", "Cannot build hotel on this property");
-      return;
-    }
-
-    const hasMonopoly = hasColorMonopoly(room, uid, propertyInfo.color);
-    if (!hasMonopoly) {
-      socket.emit("error", "You need monopoly to build hotel");
-      return;
-    }
-
-    // Build hotel (level 5)
-    player.money -= cost;
-    propertyBuildings[roomName][propertyIndex] = 5;
-
-    console.log(`🏨 Player ${player.name} built hotel on property ${propertyIndex} for Ks ${cost}`);
+    console.log(`🏨 Player ${player.name} built hotel on property ${propertyIndex} for Ks ${authoritativeCost}`);
 
     // Broadcast to all players
     io.to(roomName).emit("hotel-built", {
       uid,
       propertyIndex,
-      cost,
+      cost: authoritativeCost,
     });
 
-    io.to(roomName).emit("update-rooms", rooms);
+    emitRoomUpdate(roomName);
   });
 
   // ================= Build House =================
@@ -2187,61 +2295,51 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
     if (!room) return;
 
     // M2a: only the owner may build for their own player.
-    const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid);
+    const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid, room);
     if (!auth.ok) {
-      if (auth.reason === "forbidden") socket.emit("error", "You can only act for your own player");
+      if (auth.reason === "forbidden" || auth.reason === "viewer" || auth.reason === "bankrupt-viewer") socket.emit("error", "You can only act for your own player");
       return;
     }
     const uid = auth.uid;
-
-    const player = room.players.find((p) => p.uid === uid);
-    if (!player) return;
-
-    // Check if player owns the property
-    if (!player.inventory.properties.includes(propertyIndex)) {
-      socket.emit("error", "You don't own this property");
-      return;
-    }
 
     // Initialize buildings for room if not exists
     if (!propertyBuildings[roomName]) {
       propertyBuildings[roomName] = {};
     }
 
-    const currentLevel = propertyBuildings[roomName][propertyIndex] || 0;
-
-    // Check if maximum reached (level 5 = hotel is the max)
-    if (currentLevel >= 5) {
-      socket.emit("error", "Maximum buildings reached - hotel already built (level 5)");
+    const build = applyBuildingAction({
+      room,
+      uid,
+      propertyIndex,
+      kind: "house",
+      buildings: propertyBuildings[roomName],
+      clientCost: cost,
+      locks: {
+        pendingDebt: debtLedger.hasDebt(roomName),
+        pendingCard: cardDraw.hasBlockingTurnState(roomName),
+      },
+    });
+    if (!build.ok || !build.player || build.cost === undefined || build.newLevel === undefined) {
+      emitActionError(socket, build.reason, {
+        "game-not-in-progress": "Building is only allowed during a game",
+        "not-active-player": "You can only act for your own player",
+        "not-your-turn": "It is not your turn",
+        "action-locked": "Finish resolving the pending card or debt first",
+        "invalid-building": "Invalid building",
+        "invalid-property": "Cannot build house on this property",
+        "not-owner": "You don't own this property",
+        "no-monopoly": "You need monopoly to build houses",
+        "max-houses": "Maximum houses reached - build a hotel instead",
+        "insufficient-funds": "Not enough money to build house",
+      });
       return;
     }
-
-    // Check if player has enough money
-    if (player.money < cost) {
-      socket.emit("error", "Not enough money to build house");
-      return;
-    }
-
-    // Check if player has monopoly (required to build houses)
-    const propertyInfo = propertyRentData[propertyIndex];
-    if (!propertyInfo) {
-      socket.emit("error", "Cannot build house on this property");
-      return;
-    }
-
-    const hasMonopoly = hasColorMonopoly(room, uid, propertyInfo.color);
-    if (!hasMonopoly) {
-      socket.emit("error", "You need monopoly to build houses");
-      return;
-    }
-
-    // Build house (increment level by 1)
-    const newLevel = currentLevel + 1;
-    player.money -= cost;
-    propertyBuildings[roomName][propertyIndex] = newLevel;
-
+    const player = build.player;
+    const authoritativeCost = build.cost;
+    const newLevel = build.newLevel;
     const isHotel = newLevel === 5;
-    console.log(`🏠 Player ${player.name} built ${isHotel ? 'hotel' : 'house ' + newLevel} on property ${propertyIndex} for $${cost}`);
+
+    console.log(`🏠 Player ${player.name} built ${isHotel ? 'hotel' : 'house ' + newLevel} on property ${propertyIndex} for $${authoritativeCost}`);
 
     // Broadcast to all players
     io.to(roomName).emit("house-built", {
@@ -2249,10 +2347,10 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
       propertyIndex,
       houseCount: newLevel >= 5 ? 4 : newLevel,
       hasHotel: isHotel,
-      cost,
+      cost: authoritativeCost,
     });
 
-    io.to(roomName).emit("update-rooms", rooms);
+    emitRoomUpdate(roomName);
   });
 
   // ================= AUCTION SYSTEM =================
@@ -2270,7 +2368,7 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
     }
 
     // Membership: the auctioneer must own a player in this room.
-    const auth = authorizePlayerAction(socket.data.uid, room.players, undefined);
+    const auth = authorizePlayerAction(socket.data.uid, room.players, undefined, room);
     if (!auth.ok) {
       socket.emit("error", "You are not a player in this room");
       return;
@@ -2303,25 +2401,76 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
     }
     startingPrice = Math.floor(price);
 
-    // Check if auction already active
-    if (activeAuctions[roomName]?.active) {
-      socket.emit("error", "Auction already in progress");
+    // Check if auction already active. A stale auction bound to a deleted or
+    // replaced room instance is canceled instead of blocking the new room.
+    const existingAuction = activeAuctions[roomName];
+    if (existingAuction?.active) {
+      if (!isAuctionBoundToRoom(existingAuction, roomName, room)) {
+        cancelAuctionForRoom(activeAuctions, roomName);
+      } else {
+        socket.emit("error", "Auction already in progress");
+        return;
+      }
+    }
+
+    const pendingDecision = propertyDecisionService.getPending(room);
+    if (
+      pendingDecision &&
+      (pendingDecision.uid !== auth.uid ||
+        pendingDecision.propertyIndex !== propertyIndex ||
+        pendingDecision.mode !== "purchase")
+    ) {
+      socket.emit("error", "Resolve the pending property decision before starting an auction");
       return;
     }
+
+    // Server-authoritative checks: active turn, current property cell, unowned
+    // property and no pending debt/card lock.
+    const auctionStartCheck = validateAuctionStart({
+      room,
+      uid: auth.uid,
+      propertyIndex,
+      locks: {
+        pendingDebt: debtLedger.hasDebt(roomName),
+        pendingCard: cardDraw.hasBlockingTurnState(roomName),
+      },
+    });
+    if (!auctionStartCheck.ok) {
+      emitActionError(socket, auctionStartCheck.reason, {
+        "game-not-in-progress": "Auctions are only available during a game",
+        "not-active-player": "You cannot start an auction right now",
+        "not-your-turn": "It is not your turn to start an auction",
+        "action-locked": "Finish resolving the pending card or debt first",
+        "invalid-property": "Invalid property for auction",
+        "not-on-property": "You can only auction the property you are currently on",
+        "already-owned": "Property is already owned",
+      });
+      return;
+    }
+
+    const decisionStart = propertyDecisionService.beginAuction(room, auth.uid, propertyIndex);
+    if (!decisionStart.ok) {
+      emitActionError(socket, decisionStart.reason, {
+        "pending-auction": "An auction is already in progress for this property",
+        "pending-decision-mismatch": "Resolve the pending property decision before starting an auction",
+      });
+      return;
+    }
+    room.lastTurnTimestamp = Date.now();
 
     const cell = propertyRentData[propertyIndex];
     const propertyName = cell ? `Property ${propertyIndex}` : `Property ${propertyIndex}`;
 
-    // Initialize auction. `startedBy` records who may end it early.
-    activeAuctions[roomName] = {
-      propertyIndex,
-      currentBid: startingPrice || 10,
-      highestBidder: null,
-      bids: [],
-      active: true,
+    // Initialize auction. `startedBy` records who may end it early, and the
+    // auction is bound to this exact room instance so a same-name room created
+    // after deletion can never be settled by this auction or its old timer.
+    const startedAuction = createBoundAuction({
+      room,
       startedBy: auth.uid,
-      endTime: Date.now() + 30000, // 30 seconds auction
-    };
+      propertyIndex,
+      startingPrice: startingPrice || 10,
+    });
+    activeAuctions[roomName] = startedAuction;
 
     // Broadcast auction start to all players in room
     io.to(roomName).emit("auction-started", {
@@ -2329,19 +2478,46 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
       startingPrice: startingPrice || 10,
       propertyName,
       message: `🔨 Auction started for ${propertyName}! Starting bid: $${startingPrice || 10}`,
-      endTime: Date.now() + 30000,
+      endTime: startedAuction.endTime,
     });
 
     console.log(`🔨 Auction started in ${roomName} for property ${propertyIndex} at $${startingPrice || 10}`);
 
-    // Auto-end auction after 30 seconds
-    setTimeout(() => {
-      const auction = activeAuctions[roomName];
-      if (auction?.active) {
+    // Auto-end auction after 30 seconds. The scheduler checks map identity,
+    // room binding and liveness; cancellation clears the timer on deletion,
+    // game start and game end, and stale callbacks still fail closed.
+    scheduleBoundAuctionTimeout({
+      activeAuctions,
+      roomName,
+      room,
+      auction: startedAuction,
+      timeoutMs: Math.max(0, startedAuction.endTime - Date.now()),
+      schedule: (callback, ms) => setTimeout(callback, ms),
+      cancel: (handle) => clearTimeout(handle),
+      isRoomLive: () => rooms[roomName] === room,
+      onTimeout: () => {
         console.log(`⏰ Auto-ending auction in ${roomName}`);
-        endAuctionInternal(roomName, room);
-      }
-    }, 30000);
+        const ended = endAuctionInternal(roomName, room);
+        if (!ended) {
+          const current = activeAuctions[roomName];
+          if (current === startedAuction && current.active === true && current.roomRef === room) {
+            cancelAuctionForRoom(activeAuctions, roomName);
+            io.to(roomName).emit("auction-ended", {
+              propertyIndex: startedAuction.propertyIndex,
+              winnerUid: null,
+              finalPrice: 0,
+              message: "Auction ended without an award",
+            });
+            const decision = propertyDecisionService.finishAuction({
+              roomName,
+              room,
+              auction: startedAuction,
+            });
+            if (!decision.advanced) emitRoomUpdate(roomName);
+          }
+        }
+      },
+    });
   });
 
   // Place bid in auction
@@ -2349,32 +2525,55 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
     const room = rooms[roomName];
     if (!room) return;
 
-    const auction = activeAuctions[roomName];
-    if (!auction || !auction.active) {
+    const auction = getBoundActiveAuction(activeAuctions, roomName, room);
+    if (!auction) {
+      if (
+        activeAuctions[roomName]?.active &&
+        !isAuctionBoundToRoom(activeAuctions[roomName], roomName, room)
+      ) {
+        cancelAuctionForRoom(activeAuctions, roomName);
+      }
       socket.emit("error", "No active auction");
       return;
     }
 
     // M2a: bids are placed by the bidder's own authenticated identity.
-    const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid);
+    const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid, room);
     if (!auth.ok) {
-      if (auth.reason === "forbidden") socket.emit("error", "You can only act for your own player");
+      if (auth.reason === "forbidden" || auth.reason === "viewer" || auth.reason === "bankrupt-viewer") socket.emit("error", "You can only act for your own player");
       return;
     }
 
-    const player = room.players.find((p) => p.uid === auth.uid);
-    if (!player) return;
-
-    // Validate bid
-    if (bidAmount <= auction.currentBid) {
-      socket.emit("error", `Bid must be higher than current bid ($${auction.currentBid})`);
+    const bidCheck = validateAuctionBid({
+      room,
+      uid: auth.uid,
+      auction,
+      bidAmount,
+      locks: {
+        pendingDebt: debtLedger.hasDebt(roomName),
+        pendingCard: cardDraw.hasBlockingTurnState(roomName),
+      },
+    });
+    if (!bidCheck.ok || !bidCheck.player) {
+      if (bidCheck.reason === "bid-too-low") {
+        socket.emit("error", `Bid must be higher than current bid ($${auction.currentBid})`);
+      } else {
+        emitActionError(socket, bidCheck.reason, {
+          "game-not-in-progress": "Auctions are only available during a game",
+          "not-active-player": "You can only act for your own player",
+          "action-locked": "Finish resolving the pending card or debt first",
+          "no-active-auction": "No active auction",
+          "room-mismatch": "No active auction",
+          "auction-expired": "Auction has ended",
+          "invalid-bid": "Invalid bid amount",
+          "bid-too-low": `Bid must be higher than current bid ($${auction.currentBid})`,
+          "invalid-funds": "Invalid player balance",
+          "insufficient-funds": "Not enough money for this bid",
+        });
+      }
       return;
     }
-
-    if (player.money < bidAmount) {
-      socket.emit("error", "Not enough money for this bid");
-      return;
-    }
+    const player = bidCheck.player;
 
     // Update auction
     auction.currentBid = bidAmount;
@@ -2392,44 +2591,87 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
     });
   });
 
-  // Internal function to end auction (used by both timeout and socket event)
-  const endAuctionInternal = (roomName: string, room: any) => {
-    const auction = activeAuctions[roomName];
-    if (!auction || !auction.active) return;
-
-    auction.active = false;
+  // Internal function to end auction (used by both timeout and socket event).
+  // Settlement validation happens before any irreversible auction completion:
+  // a rejected award leaves the auction active, mapped, timed and retryable.
+  const endAuctionInternal = (roomName: string, room: any, allowEarlyEnd = false): boolean => {
+    const completionCheck = validateBoundAuctionCompletion({
+      activeAuctions,
+      roomName,
+      room,
+      rooms,
+      allowEarlyEnd,
+    });
+    if (!completionCheck.ok || !completionCheck.auction) return false;
+    const auction = completionCheck.auction;
 
     if (auction.highestBidder) {
-      const winner = room.players.find((p: any) => p.uid === auction.highestBidder);
-      if (winner) {
-        winner.money -= auction.currentBid;
-        winner.inventory.properties.push(auction.propertyIndex);
-
-        console.log(`🏆 Auction ended in ${roomName}. ${winner.name} won property ${auction.propertyIndex} for $${auction.currentBid}`);
-
-        io.to(roomName).emit("auction-ended", {
-          propertyIndex: auction.propertyIndex,
-          winnerUid: winner.uid,
-          finalPrice: auction.currentBid,
-          message: `🏆 ${winner.name} won the auction for $${auction.currentBid}!`,
-        });
-
-        io.to(roomName).emit("property-bought", {
-          uid: winner.uid,
-          propertyIndex: auction.propertyIndex,
-          price: auction.currentBid,
-        });
+      const settlementCheck = validateAuctionSettlement(room, auction);
+      if (!settlementCheck.ok) {
+        console.log(`⚠️ Auction settlement rejected in ${roomName}: ${settlementCheck.reason}`);
+        return false;
       }
-    } else {
+
+      // Validate and apply the award from authoritative room/auction state
+      // before irreversible completion/removal. Any failed award leaves the
+      // auction active and mapped so an authorized retry can still complete it.
+      const award = settleAuctionAward(room, auction);
+      if (!award.ok || !award.winner || typeof award.finalPrice !== "number") {
+        console.log(`⚠️ Auction ended without an award in ${roomName}: ${award.reason}`);
+        return false;
+      }
+
+      const completion = completeBoundAuction({
+        activeAuctions,
+        roomName,
+        room,
+        rooms,
+        expectedAuction: auction,
+        allowEarlyEnd,
+      });
+      if (!completion.ok || !completion.auction) return false;
+
+      const winner = award.winner;
+      console.log(`🏆 Auction ended in ${roomName}. ${winner.name} won property ${auction.propertyIndex} for $${award.finalPrice}`);
+
       io.to(roomName).emit("auction-ended", {
         propertyIndex: auction.propertyIndex,
-        winnerUid: null,
-        finalPrice: 0,
-        message: "🔨 Auction ended with no bids",
+        winnerUid: winner.uid,
+        finalPrice: award.finalPrice,
+        message: `🏆 ${winner.name} won the auction for $${award.finalPrice}!`,
       });
+
+      io.to(roomName).emit("property-bought", {
+        uid: winner.uid,
+        propertyIndex: auction.propertyIndex,
+        price: award.finalPrice,
+      });
+
+      const decision = propertyDecisionService.finishAuction({ roomName, room, auction });
+      if (!decision.advanced) emitRoomUpdate(roomName);
+      return true;
     }
 
-    io.to(roomName).emit("update-rooms", rooms);
+    const completion = completeBoundAuction({
+      activeAuctions,
+      roomName,
+      room,
+      rooms,
+      expectedAuction: auction,
+      allowEarlyEnd,
+    });
+    if (!completion.ok || !completion.auction) return false;
+
+    io.to(roomName).emit("auction-ended", {
+      propertyIndex: auction.propertyIndex,
+      winnerUid: null,
+      finalPrice: 0,
+      message: "🔨 Auction ended with no bids",
+    });
+
+    const decision = propertyDecisionService.finishAuction({ roomName, room, auction });
+    if (!decision.advanced) emitRoomUpdate(roomName);
+    return true;
   };
 
   // End auction manually or by timeout
@@ -2438,14 +2680,30 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
   socket.on("end-auction", ({ roomName }) => {
     const room = rooms[roomName];
     if (!room) return;
+    if (room.status !== "in-game") {
+      socket.emit("error", "Auctions are only available during a game");
+      return;
+    }
 
-    const auction = activeAuctions[roomName];
-    if (!auction?.active) {
+    const auction = getBoundActiveAuction(activeAuctions, roomName, room);
+    if (!auction) {
+      // A rejected settlement leaves the auction active so a later authorized
+      // retry or timeout can complete it when the underlying state is valid.
+      if (
+        activeAuctions[roomName]?.active &&
+        !isAuctionBoundToRoom(activeAuctions[roomName], roomName, room)
+      ) {
+        cancelAuctionForRoom(activeAuctions, roomName);
+      }
       socket.emit("error", "No active auction");
       return;
     }
 
     const uid = socket.data.uid;
+    if (!isActivePlayerUid(room, uid)) {
+      socket.emit("error", "You cannot end an auction right now");
+      return;
+    }
     const isHost = isRoomHost(uid, room);
     const isAuctioneer = typeof auction.startedBy === "string" && auction.startedBy === uid;
     if (!isHost && !isAuctioneer) {
@@ -2453,7 +2711,7 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
       return;
     }
 
-    endAuctionInternal(roomName, room);
+    endAuctionInternal(roomName, room, true);
   });
 
   // ================= Sell Property to Bank =================
@@ -2462,45 +2720,34 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
     if (!room) return;
 
     // M2a: only the owner may sell their own property.
-    const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid);
+    const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid, room);
     if (!auth.ok) {
-      if (auth.reason === "forbidden") socket.emit("error", "You can only act for your own player");
+      if (auth.reason === "forbidden" || auth.reason === "viewer" || auth.reason === "bankrupt-viewer") socket.emit("error", "You can only act for your own player");
       return;
     }
 
-    const player = room.players.find((p) => p.uid === auth.uid);
-    if (!player) return;
-
-    // Check if player owns the property
-    const propertyIndexInInventory = player.inventory.properties.indexOf(propertyIndex);
-    if (propertyIndexInInventory === -1) {
-      socket.emit("error", "You don't own this property");
+    const sale = executeSellPropertyToBank({
+      room,
+      uid: auth.uid,
+      propertyIndex,
+      buildings: propertyBuildings[roomName],
+    });
+    if (!sale.ok || !sale.player || sale.sellPrice === undefined) {
+      emitActionError(socket, sale.reason, {
+        "game-not-in-progress": "Cannot sell property - game not in progress",
+        "not-active-player": "You can only act for your own player",
+        "not-your-turn": "It is not your turn",
+        "invalid-property": "Invalid property",
+        "not-owner": "You don't own this property",
+        "has-buildings": "Sell all buildings first before selling property",
+      });
       return;
     }
-
-    // Check if any buildings exist (must sell houses/hotel first)
-    if ((propertyBuildings[roomName]?.[propertyIndex] || 0) > 0) {
-      socket.emit("error", "Sell all buildings first before selling property");
-      return;
-    }
-
-    // Calculate sell price using centralized originalPrice from propertyRentData
+    const player = sale.player;
+    const sellPrice = sale.sellPrice;
     const propertyInfo = propertyRentData[propertyIndex];
-    const originalPrice = propertyInfo?.originalPrice || 0;
-    const sellPrice = Math.floor(originalPrice / 2);
 
-    // Remove property from inventory
-    player.inventory.properties.splice(propertyIndexInInventory, 1);
-
-    // Add money to player
-    player.money += sellPrice;
-
-    // Remove hotel data if exists
-    if (propertyBuildings[roomName]?.[propertyIndex]) {
-      delete propertyBuildings[roomName][propertyIndex];
-    }
-
-    console.log(`💰 Player ${player.name} sold property ${propertyIndex} (${propertyInfo ? 'priced at $' + originalPrice : 'unknown price'}) to bank for $${sellPrice}`);
+    console.log(`💰 Player ${player.name} sold property ${propertyIndex} (${propertyInfo ? 'priced at $' + propertyInfo.originalPrice : 'unknown price'}) to bank for $${sellPrice}`);
 
     // Broadcast to all players
     io.to(roomName).emit("property-sold-to-bank", {
@@ -2510,7 +2757,7 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
       playerName: player.name,
     });
 
-    io.to(roomName).emit("update-rooms", rooms);
+    emitRoomUpdate(roomName);
   });
 
   // ================= Handle Jail Card Decision =================
@@ -2519,15 +2766,28 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
     if (!room) return;
 
     // M2a: the card belongs to one player; only that player may spend it.
-    const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid);
+    const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid, room);
     if (!auth.ok) {
-      if (auth.reason === "forbidden") socket.emit("error", "You can only act for your own player");
+      if (auth.reason === "forbidden" || auth.reason === "viewer" || auth.reason === "bankrupt-viewer") socket.emit("error", "You can only act for your own player");
       return;
     }
     const uid = auth.uid;
 
     const player = room.players.find((p) => p.uid === uid);
     if (!player || !player.pendingJailDecision) return;
+
+    const jailCheck = validateJailCardDecision({ room, uid, useCard });
+    if (!jailCheck.ok) {
+      emitActionError(socket, jailCheck.reason, {
+        "game-not-in-progress": "Cannot decide jail card - game not in progress",
+        "not-active-player": "You can only act for your own player",
+        "not-your-turn": "It is not your turn",
+        "no-pending-decision": "No jail card decision is pending",
+        "invalid-decision": "Invalid jail card decision",
+        "no-jail-card": "You no longer have a Get Out of Jail Free card",
+      });
+      return;
+    }
 
     // Clear the pending decision
     player.pendingJailDecision = false;
@@ -2604,7 +2864,7 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
       serverTime: Date.now(),
     });
 
-    io.to(roomName).emit("update-rooms", rooms);
+    emitRoomUpdate(roomName);
   });
 
 // ================= Set Player Color =================
@@ -2613,9 +2873,9 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
     if (!room) return;
 
     // M2a: a player may only recolour their own token.
-    const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid);
+    const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid, room);
     if (!auth.ok) {
-      if (auth.reason === "forbidden") socket.emit("error", "You can only act for your own player");
+      if (auth.reason === "forbidden" || auth.reason === "viewer" || auth.reason === "bankrupt-viewer") socket.emit("error", "You can only act for your own player");
       return;
     }
 
@@ -2630,30 +2890,45 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
     io.to(roomName).emit("player-color-updated", { uid: auth.uid, color });
 
     // Also update room state
-    io.to(roomName).emit("update-rooms", rooms);
+    emitRoomUpdate(roomName);
   });
 
   // ================= Chat Messages =================
   // M2a: `uid` and `name` used to be taken from the payload, so anyone could
   // post a message as another player. Both now come from the verified socket.
-  socket.on("send-chat-message", ({ roomName, message }) => {
-    const room = rooms[roomName];
-    if (!room) return;
+  socket.on("send-chat-message", (payload) => {
+    try {
+      if (!payload || typeof payload !== "object") return;
+      const { roomName, message } = payload as { roomName?: unknown; message?: unknown };
+      if (typeof roomName !== "string" || typeof message !== "string") return;
 
-    const sender = room.players.find((p) => p.uid === socket.data.uid);
-    if (!sender) return;
+      const room = rooms[roomName];
+      if (!room) return;
 
-    // Broadcast message to all players in the room
-    const chatMessage = {
-      uid: sender.uid,
-      name: sender.name,
-      message,
-      timestamp: Date.now(),
-    };
-    console.log(`💬 Chat in ${roomName}: ${name} says "${message}"`);
-    
-    // Emit to all clients in the room (including sender)
-    io.to(roomName).emit("chat-message", chatMessage);
+      // Chat is public to the room. The sender is resolved from room membership
+      // (including viewers) and never from client-supplied identity fields.
+      const playerSender = room.players.find((p) => p.uid === socket.data.uid);
+      const viewerSender =
+        !playerSender && Array.isArray(room.viewers)
+          ? room.viewers.find((v) => v.uid === socket.data.uid)
+          : undefined;
+      const sender = playerSender || viewerSender;
+      if (!sender) return;
+
+      // Broadcast message to all participants in the room (public chat)
+      const chatMessage = {
+        uid: sender.uid,
+        name: sender.name,
+        message,
+        timestamp: Date.now(),
+      };
+      console.log(`💬 Chat in ${roomName}: ${sender.name} says "${message}"`);
+
+      // Emit to all clients in the room (including sender)
+      io.to(roomName).emit("chat-message", chatMessage);
+    } catch (err) {
+      console.error(`❌ Failed to process chat message:`, err);
+    }
   });
 
    
@@ -2664,27 +2939,58 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
     if (!room) return;
 
     // M2a: offers can only originate from the sender's own player.
-    const auth = authorizePlayerAction(socket.data.uid, room.players, fromUid);
+    const auth = authorizePlayerAction(socket.data.uid, room.players, fromUid, room);
     if (!auth.ok) {
-      if (auth.reason === "forbidden") socket.emit("error", "You can only trade your own assets");
+      if (auth.reason === "forbidden" || auth.reason === "viewer" || auth.reason === "bankrupt-viewer") socket.emit("error", "You can only trade your own assets");
       return;
     }
 
-    const fromPlayer = room.players.find((p) => p.uid === auth.uid);
-    const toPlayer = room.players.find((p) => p.uid === toUid);
-    if (!fromPlayer || !toPlayer) return;
-
-    console.log(`🤝 Trade offer from ${fromPlayer.name} to ${toPlayer.name}`);
-
-    // Send trade offer to target player
-    io.to(roomName).emit("trade-offer-received", {
-      tradeId: Date.now().toString(),
-      fromUid,
-      fromName: fromPlayer.name,
+    // Store the normalized, server-authoritative offer. The recipient's accept
+    // request must reference this stored record (never client-invented terms).
+    const created = createStoredTradeOffer({
+      room,
+      uid: auth.uid,
       toUid,
-      toName: toPlayer.name,
       offer,
       request,
+      locks: {
+        pendingDebt: debtLedger.hasDebt(roomName),
+        pendingCard: cardDraw.hasBlockingTurnState(roomName),
+      },
+    });
+    if (!created.ok || !created.offer || !created.fromPlayer || !created.toPlayer) {
+      emitActionError(socket, created.reason, {
+        "game-not-in-progress": "Trades are only available during a game",
+        "not-active-player": "You can only trade your own assets",
+        "action-locked": "Finish resolving the pending card or debt first",
+        "recipient-not-found": "Trade recipient not found",
+        "recipient-not-active": "That participant is no longer an active player",
+        "self-trade": "You cannot trade with yourself",
+        "invalid-offer": "Invalid trade offer",
+        "invalid-request": "Invalid trade request",
+        "invalid-property": "Invalid property in trade",
+        "duplicate-property": "Duplicate property in trade",
+        "invalid-money": "Invalid trade money",
+        "overlapping-properties": "Trade cannot exchange the same property both ways",
+        "offer-property-not-owned": "You don't own all offered properties",
+        "insufficient-funds": "Not enough money for this offer",
+        "offer-limit-reached": "Too many pending trade offers in this room",
+      });
+      return;
+    }
+
+    const storedOffer = created.offer;
+    console.log(`🤝 Trade offer from ${created.fromPlayer.name} to ${created.toPlayer.name}`);
+
+    // Send authoritative stored trade offer only to the intended recipient.
+    emitPrivateParticipant(room, storedOffer.toUid, "trade-offer-received", {
+      tradeId: storedOffer.tradeId,
+      fromUid: storedOffer.fromUid,
+      fromName: created.fromPlayer.name,
+      toUid: storedOffer.toUid,
+      toName: created.toPlayer.name,
+      offer: storedOffer.offer,
+      request: storedOffer.request,
     });
   });
 
@@ -2692,70 +2998,112 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
     const room = rooms[roomName];
     if (!room) return;
 
-    // M2a: only the receiving party may accept, and the confirmed trade must be
-    // the one this socket was actually offered.
-    const auth = authorizePlayerAction(socket.data.uid, room.players, toUid);
+    // M2a: only the receiving party may accept.
+    const auth = authorizePlayerAction(socket.data.uid, room.players, toUid, room);
     if (!auth.ok) {
-      if (auth.reason === "forbidden") socket.emit("error", "You can only accept trades addressed to you");
+      if (auth.reason === "forbidden" || auth.reason === "viewer" || auth.reason === "bankrupt-viewer") socket.emit("error", "You can only accept trades addressed to you");
       return;
     }
 
-    const fromPlayer = room.players.find((p) => p.uid === fromUid);
-    const toPlayer = room.players.find((p) => p.uid === toUid);
-    if (!fromPlayer || !toPlayer) return;
-
-    // Validate trade - check ownership and funds
-    const fromOwnsProperties = offer.properties.every((prop: number) => 
-      fromPlayer.inventory.properties.includes(prop)
-    );
-    const toOwnsProperties = request.properties.every((prop: number) => 
-      toPlayer.inventory.properties.includes(prop)
-    );
-    const fromHasMoney = fromPlayer.money >= offer.money;
-    const toHasMoney = toPlayer.money >= request.money;
-
-    if (!fromOwnsProperties || !toOwnsProperties || !fromHasMoney || !toHasMoney) {
-      io.to(roomName).emit("trade-failed", { tradeId, message: "Trade validation failed" });
+    // Execute only the stored offer after validating identity, status, terms,
+    // current ownership/balances and room/game state. Duplicate accepts reject.
+    const accepted = acceptStoredTradeOffer({
+      room,
+      uid: auth.uid,
+      payload: { tradeId, fromUid, toUid, offer, request },
+      locks: {
+        pendingDebt: debtLedger.hasDebt(roomName),
+        pendingCard: cardDraw.hasBlockingTurnState(roomName),
+      },
+    });
+    if (!accepted.ok || !accepted.offer || !accepted.fromPlayer || !accepted.toPlayer) {
+      if (
+        accepted.reason === "offer-property-not-owned" ||
+        accepted.reason === "request-property-not-owned" ||
+        accepted.reason === "insufficient-funds"
+      ) {
+        socket.emit("trade-failed", {
+          tradeId,
+          message: "Trade validation failed",
+        });
+      } else {
+        emitActionError(socket, accepted.reason, {
+          "game-not-in-progress": "Trades are only available during a game",
+          "not-active-player": "You can only accept trades addressed to you",
+          "action-locked": "Finish resolving the pending card or debt first",
+          "missing-trade-id": "Missing trade id",
+          "offer-not-found": "Trade offer not found or expired",
+          "offer-pending": "Trade offer is still pending",
+          "offer-accepted": "Trade offer was already accepted",
+          "offer-declined": "Trade offer was already declined",
+          "invalid-offer": "Stored trade offer is invalid",
+          "invalid-request": "Stored trade request is invalid",
+          "invalid-funds": "Invalid participant balance",
+          "not-recipient": "This trade offer was not made to you",
+          "forged-sender": "Trade sender does not match the stored offer",
+          "forged-recipient": "Trade recipient does not match the stored offer",
+          "forged-terms": "Trade terms do not match the stored offer",
+          "participants-not-found": "Trade participant not found",
+          "participants-not-active": "Both trade parties must be active players",
+          "invalid-inventory": "Invalid trade participant inventory",
+          "offer-property-not-owned": "Trade validation failed",
+          "request-property-not-owned": "Trade validation failed",
+          "insufficient-funds": "Trade validation failed",
+          "overlapping-properties": "Invalid trade terms",
+          "self-trade": "You cannot trade with yourself",
+        });
+      }
       return;
     }
 
-    // Execute trade - transfer properties
-    // From -> To
-    offer.properties.forEach((prop: number) => {
-      const idx = fromPlayer.inventory.properties.indexOf(prop);
-      if (idx > -1) fromPlayer.inventory.properties.splice(idx, 1);
-      toPlayer.inventory.properties.push(prop);
-    });
-
-    // To -> From
-    request.properties.forEach((prop: number) => {
-      const idx = toPlayer.inventory.properties.indexOf(prop);
-      if (idx > -1) toPlayer.inventory.properties.splice(idx, 1);
-      fromPlayer.inventory.properties.push(prop);
-    });
-
-    // Transfer money
-    fromPlayer.money -= offer.money;
-    fromPlayer.money += request.money;
-    toPlayer.money -= request.money;
-    toPlayer.money += offer.money;
+    const storedOffer = accepted.offer;
+    const fromPlayer = accepted.fromPlayer;
+    const toPlayer = accepted.toPlayer;
     console.log(`✅ Trade completed: ${fromPlayer.name} ↔ ${toPlayer.name}`);
 
-    io.to(roomName).emit("trade-completed", {
-      tradeId,
-      fromUid,
+    const completedPayload = {
+      tradeId: storedOffer.tradeId,
+      fromUid: storedOffer.fromUid,
       fromName: fromPlayer.name,
-      toUid,
+      toUid: storedOffer.toUid,
       toName: toPlayer.name,
-      offer,
-      request,
-    });
+      offer: storedOffer.offer,
+      request: storedOffer.request,
+    };
+    emitPrivateParticipant(room, storedOffer.toUid, "trade-completed", completedPayload, socket);
+    emitPrivateParticipant(room, storedOffer.fromUid, "trade-completed", completedPayload);
 
-    io.to(roomName).emit("update-rooms", rooms);
+    emitRoomUpdate(roomName);
   });
 
   socket.on("decline-trade", ({ roomName, tradeId }) => {
-    io.to(roomName).emit("trade-declined", { tradeId });
+    const room = rooms[roomName];
+    if (!room) return;
+    const auth = authorizePlayerAction(socket.data.uid, room.players, undefined, room);
+    if (!auth.ok) {
+      if (auth.reason === "forbidden" || auth.reason === "viewer" || auth.reason === "bankrupt-viewer") {
+        socket.emit("error", "You cannot decline a trade right now");
+      }
+      return;
+    }
+
+    const declined = declineStoredTradeOffer({ room, uid: auth.uid, tradeId });
+    if (!declined.ok || !declined.offer) {
+      emitActionError(socket, declined.reason, {
+        "game-not-in-progress": "Trades are only available during a game",
+        "not-active-player": "You cannot decline a trade right now",
+        "missing-trade-id": "Missing trade id",
+        "offer-not-found": "Trade offer not found or expired",
+        "offer-accepted": "Trade offer was already accepted",
+        "offer-declined": "Trade offer was already declined",
+        "invalid-offer": "Stored trade offer is invalid",
+        "not-party": "You are not a party to this trade offer",
+      });
+      return;
+    }
+    const declinedPayload = { tradeId: declined.offer.tradeId };
+    emitPrivateParticipant(room, declined.offer.fromUid, "trade-declined", declinedPayload);
+    emitPrivateParticipant(room, declined.offer.toUid, "trade-declined", declinedPayload, socket);
   });
 
   // ================= Update Player Cosmetics =================
@@ -2764,9 +3112,9 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
     if (!room) return;
 
     // M2a: cosmetics belong to one account; only that account may change them.
-    const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid);
+    const auth = authorizePlayerAction(socket.data.uid, room.players, claimedUid, room);
     if (!auth.ok) {
-      if (auth.reason === "forbidden") socket.emit("error", "You can only act for your own player");
+      if (auth.reason === "forbidden" || auth.reason === "viewer" || auth.reason === "bankrupt-viewer") socket.emit("error", "You can only act for your own player");
       return;
     }
 
@@ -2790,7 +3138,7 @@ socket.on("declare-bankruptcy", async ({ roomName, uid: claimedUid, ownerUid, de
       console.log(`✨ Player ${outcome.player?.name} updated their cosmetics via background fetch mid-game!`);
     }
 
-    io.to(roomName).emit("update-rooms", rooms);
+    emitRoomUpdate(roomName);
   });
 
   registerTradeHandlers(socket);
@@ -2889,7 +3237,7 @@ socket.on("voice-signal", ({
   const VALID_SIGNAL_TYPES = ["offer", "answer", "ice-candidate"];
   if (!signal || typeof signal !== "object" || !VALID_SIGNAL_TYPES.includes(signal.type)) return;
 
-  io.to(targetPlayer.socketId).emit("voice-signal", {
+  emitToConnectedSocket(io, targetPlayer.socketId, "voice-signal", {
     fromUid: sender.uid,
     type: signal.type,
     data: signal.data
@@ -2997,7 +3345,7 @@ socket.on("voice-message-chunk", ({ messageId, chunk, isLast }: any) => {
     const oldMoney = player.money;
     player.money = money;
     console.log(`🔧 [ADMIN] Set ${player.name}'s money: Ks ${oldMoney} → Ks ${money}`);
-    io.to(roomName).emit("update-rooms", rooms);
+    emitRoomUpdate(roomName);
     socket.emit("admin-success", `Set ${player.name}'s money to Ks ${money}`);
   });
 
@@ -3017,7 +3365,7 @@ socket.on("voice-message-chunk", ({ messageId, chunk, isLast }: any) => {
       money: player.money,
       nextPlayerUid: uid,
     });
-    io.to(roomName).emit("update-rooms", rooms);
+    emitRoomUpdate(roomName);
     socket.emit("admin-success", `Moved ${player.name} to position ${position}`);
   });
 
@@ -3039,7 +3387,7 @@ socket.on("voice-message-chunk", ({ messageId, chunk, isLast }: any) => {
       }
     });
     console.log(`🔧 [ADMIN] Gave ${player.name} properties: [${newProps.join(", ")}]`);
-    io.to(roomName).emit("update-rooms", rooms);
+    emitRoomUpdate(roomName);
     socket.emit("admin-success", `Gave ${player.name} ${newProps.length} properties`);
   });
 
@@ -3057,7 +3405,7 @@ socket.on("voice-message-chunk", ({ messageId, chunk, isLast }: any) => {
     } else if (level > 0) {
       io.to(roomName).emit("house-built", { uid: "admin", propertyIndex, houseCount: level, hasHotel: false, cost: 0 });
     }
-    io.to(roomName).emit("update-rooms", rooms);
+    emitRoomUpdate(roomName);
     socket.emit("admin-success", `Set property ${propertyIndex} to ${levelText}`);
   });
 
@@ -3110,7 +3458,7 @@ socket.on("voice-message-chunk", ({ messageId, chunk, isLast }: any) => {
         const friendData = onlineUsers.get(fid);
         if (friendData) {
           for (const sid of friendData.socketIds) {
-            io.to(sid).emit("friend-status-changed", { userId: uid, online: true });
+            emitToConnectedSocket(io, sid, "friend-status-changed", { userId: uid, online: true });
           }
         }
       }
@@ -3161,9 +3509,9 @@ socket.on("voice-message-chunk", ({ messageId, chunk, isLast }: any) => {
     const targetData = onlineUsers.get(toUserId);
     if (targetData) {
       for (const sid of targetData.socketIds) {
-        io.to(sid).emit("friend-new-message", message);
+        emitToConnectedSocket(io, sid, "friend-new-message", message);
         // Push unread count increment (so client doesn't need to fetch)
-        io.to(sid).emit("friend-unread-update", { fromUserId, delta: 1 });
+        emitToConnectedSocket(io, sid, "friend-unread-update", { fromUserId, delta: 1 });
       }
     }
   });
@@ -3183,7 +3531,7 @@ socket.on("voice-message-chunk", ({ messageId, chunk, isLast }: any) => {
     const targetData = onlineUsers.get(toUserId);
     if (targetData) {
       for (const sid of targetData.socketIds) {
-        io.to(sid).emit("friend-request-received", { fromUsername, fromUserId });
+        emitToConnectedSocket(io, sid, "friend-request-received", { fromUsername, fromUserId });
       }
     }
   });
@@ -3202,7 +3550,7 @@ socket.on("voice-message-chunk", ({ messageId, chunk, isLast }: any) => {
     const targetData = onlineUsers.get(toUserId);
     if (targetData) {
       for (const sid of targetData.socketIds) {
-        io.to(sid).emit("friend-request-accepted", { fromUsername, fromUserId });
+        emitToConnectedSocket(io, sid, "friend-request-accepted", { fromUsername, fromUserId });
       }
     }
   });
@@ -3221,7 +3569,7 @@ socket.on("voice-message-chunk", ({ messageId, chunk, isLast }: any) => {
     const targetData = onlineUsers.get(toUserId);
     if (targetData) {
       for (const sid of targetData.socketIds) {
-        io.to(sid).emit("friend-gift-received", { fromUsername, fromUserId, giftType, giftAmount });
+        emitToConnectedSocket(io, sid, "friend-gift-received", { fromUsername, fromUserId, giftType, giftAmount });
       }
     }
   });
@@ -3261,13 +3609,13 @@ socket.on("voice-message-chunk", ({ messageId, chunk, isLast }: any) => {
       const targetData = onlineUsers.get(body.targetUserId);
       if (targetData) {
         for (const sid of targetData.socketIds) {
-          io.to(sid).emit("new-notification", notification);
+          emitToConnectedSocket(io, sid, "new-notification", notification);
         }
       }
     } else {
       for (const [, userData] of onlineUsers.entries()) {
         for (const sid of userData.socketIds) {
-          io.to(sid).emit("new-notification", notification);
+          emitToConnectedSocket(io, sid, "new-notification", notification);
         }
       }
     }
@@ -3285,7 +3633,7 @@ socket.on("voice-message-chunk", ({ messageId, chunk, isLast }: any) => {
           const friendData = onlineUsers.get(fid);
           if (friendData) {
             for (const sid of friendData.socketIds) {
-              io.to(sid).emit("friend-status-changed", { userId: uid, online: false });
+              emitToConnectedSocket(io, sid, "friend-status-changed", { userId: uid, online: false });
             }
           }
         }
@@ -3332,6 +3680,7 @@ socket.on("voice-message-chunk", ({ messageId, chunk, isLast }: any) => {
           
           // Delete room if empty
           if (rooms[roomName].players.length === 0) {
+            cancelAuctionForRoomInstance(activeAuctions, roomName, rooms[roomName]);
             delete rooms[roomName];
             console.log(`🗑️ Room "${roomName}" deleted - no players left`);
           } else if (disconnectedPlayer.uid && rooms[roomName].creatorUid === disconnectedPlayer.uid) {
@@ -3343,43 +3692,66 @@ socket.on("voice-message-chunk", ({ messageId, chunk, isLast }: any) => {
           disconnectedPlayer.disconnected = true;
           disconnectedPlayer.disconnectedAt = Date.now(); // Set timestamp for grace period
           disconnectedPlayer.socketId = ""; // Clear socketId
+          clearPendingDecisionForParticipant(roomName, rooms[roomName], disconnectedPlayer.uid, "player-disconnected");
 
           // M2a (L-4): an in-game host disconnect does not transfer host: the
           // seat may come back within the grace period, and swapping host mid-game
           // would change who controls the room for a transient network blip.
           // Host transfer happens once they actually leave (leave-room).
           
-          // If it was their turn, pass to next player
+          // If it was their turn, pass to next player. Exception: if a Chance /
+          // Community Chest draw is pending (or an auto-draw display/debt lock is
+          // still active), keep them active and let the backend coordinator
+          // resolve and then advance the turn.
           if (disconnectedPlayer.isActive && rooms[roomName].status === "in-game") {
-            disconnectedPlayer.isActive = false;
-            
-            // Find next non-surrendered/non-bankrupt/non-disconnected player
-            const currentIndex = rooms[roomName].players.findIndex((p) => p.uid === disconnectedPlayer.uid);
-            let nextIndex = (currentIndex + 1) % rooms[roomName].players.length;
-            let loops = 0;
-            while (
-              (rooms[roomName].players[nextIndex]?.surrendered || 
-               rooms[roomName].players[nextIndex]?.bankrupt ||
-               rooms[roomName].players[nextIndex]?.disconnected) && 
-              loops < rooms[roomName].players.length
+            if (
+              cardDraw.hasPendingDraw(roomName, disconnectedPlayer.uid) ||
+              cardDraw.hasBlockingTurnState(roomName, disconnectedPlayer.uid) ||
+              debtLedger.hasDebt(roomName, disconnectedPlayer.uid)
             ) {
-              nextIndex = (nextIndex + 1) % rooms[roomName].players.length;
-              loops++;
+              console.log(`⏳ ${disconnectedPlayer.name} disconnected during a pending card draw; the card timeout will resolve it (or the pending-debt timeout)`);
+            } else {
+              cardDraw.cancelTurnLocksForPlayer(roomName, disconnectedPlayer.uid, "player-disconnected");
+              debtLedger.cancelDebtForPlayer(roomName, disconnectedPlayer.uid, "player-disconnected");
+              disconnectedPlayer.inCardDraw = false;
+              disconnectedPlayer.isActive = false;
+
+              // Find next non-surrendered/non-bankrupt/non-disconnected player
+              const currentIndex = rooms[roomName].players.findIndex((p) => p.uid === disconnectedPlayer.uid);
+              let nextIndex = (currentIndex + 1) % rooms[roomName].players.length;
+              let loops = 0;
+              while (
+                (rooms[roomName].players[nextIndex]?.surrendered || 
+                 rooms[roomName].players[nextIndex]?.bankrupt ||
+                 rooms[roomName].players[nextIndex]?.disconnected) && 
+                loops < rooms[roomName].players.length
+              ) {
+                nextIndex = (nextIndex + 1) % rooms[roomName].players.length;
+                loops++;
+              }
+              
+              // Set next player as active if found
+              const nextPlayer = rooms[roomName].players[nextIndex];
+              if (nextPlayer && !nextPlayer.surrendered && !nextPlayer.bankrupt && !nextPlayer.disconnected) {
+                nextPlayer.isActive = true;
+                rooms[roomName].lastTurnTimestamp = Date.now();
+                io.to(roomName).emit("next-turn", {
+                  nextPlayerUid: nextPlayer.uid,
+                  nextPlayerIndex: nextIndex,
+                  lastTurnTimestamp: rooms[roomName].lastTurnTimestamp,
+                  turnDuration: nextPlayer.disconnected ? 10 : 30,
+                  serverTime: Date.now(),
+                });
+              }
             }
-            
-            // Set next player as active if found
-            const nextPlayer = rooms[roomName].players[nextIndex];
-            if (nextPlayer && !nextPlayer.surrendered && !nextPlayer.bankrupt && !nextPlayer.disconnected) {
-              nextPlayer.isActive = true;
-              rooms[roomName].lastTurnTimestamp = Date.now();
-              io.to(roomName).emit("next-turn", {
-                nextPlayerUid: nextPlayer.uid,
-                nextPlayerIndex: nextIndex,
-                lastTurnTimestamp: rooms[roomName].lastTurnTimestamp,
-                turnDuration: nextPlayer.disconnected ? 10 : 30,
-                serverTime: Date.now(),
-              });
-            }
+          } else if (
+            cardDraw.hasPendingDraw(roomName, disconnectedPlayer.uid) ||
+            cardDraw.hasBlockingTurnState(roomName, disconnectedPlayer.uid) ||
+            debtLedger.hasDebt(roomName, disconnectedPlayer.uid)
+          ) {
+            cardDraw.cancelTurnLocksForPlayer(roomName, disconnectedPlayer.uid, "inactive-disconnect");
+            debtLedger.cancelDebtForPlayer(roomName, disconnectedPlayer.uid, "inactive-disconnect");
+            disconnectedPlayer.inCardDraw = false;
           }
 
           // 3. Emit the specific 'player-disconnected' event with the UID
@@ -3398,6 +3770,22 @@ socket.on("voice-message-chunk", ({ messageId, chunk, isLast }: any) => {
           if (activePlayers.length === 1 && rooms[roomName].minDurationMet) {
             console.log(`🏆 Game ending in ${roomName} (all others disconnected/eliminated)`);
             endGame(roomName, activePlayers[0], "last-standing");
+          }
+        }
+      } else if (Array.isArray(rooms[roomName].viewers)) {
+        // Viewers remain in the participant list while in-game so they can
+        // reconnect with viewer status; waiting-room viewers are removed.
+        const disconnectedViewerIndex = rooms[roomName].viewers.findIndex(
+          (v) => v.socketId === socket.id,
+        );
+        if (disconnectedViewerIndex !== -1) {
+          if (rooms[roomName].status === "waiting") {
+            rooms[roomName].viewers.splice(disconnectedViewerIndex, 1);
+          } else {
+            const viewer = rooms[roomName].viewers[disconnectedViewerIndex];
+            viewer.disconnected = true;
+            viewer.disconnectedAt = Date.now();
+            viewer.socketId = "";
           }
         }
       }
@@ -3434,7 +3822,9 @@ const processingBots = new Set<string>();
 const passBotTurn = async (roomName: string, botUid: string) => {
   // Always get fresh room reference
   let room = rooms[roomName];
-  if (!room) return;
+  if (!room || room.status !== "in-game") return;
+  const initialRoom = room;
+  const initialGameStartTime = room.gameStartTime;
   
   // Wait for bot's own animation to complete
   const maxWaitTime = 10000; // Max 10 seconds wait
@@ -3444,7 +3834,7 @@ const passBotTurn = async (roomName: string, botUid: string) => {
     await new Promise(res => setTimeout(res, 200));
     // Refresh room reference in case it changed
     room = rooms[roomName];
-    if (!room) return;
+    if (!room || room !== initialRoom || room.status !== "in-game" || room.gameStartTime !== initialGameStartTime) return;
   }
   
   // Clear animating flag (in case timeout reached or client never sent complete)
@@ -3455,7 +3845,9 @@ const passBotTurn = async (roomName: string, botUid: string) => {
   
   // Get fresh room reference again
   room = rooms[roomName];
-  if (!room) return;
+  if (!room || room !== initialRoom || room.status !== "in-game" || room.gameStartTime !== initialGameStartTime) return;
+  const activeBeforePass = room.players.find(p => p.isActive);
+  if (activeBeforePass && activeBeforePass.uid !== botUid) return;
   
   // Debug: Log bot position before turn change
   const botPlayer = room.players.find(p => p.uid === botUid);
@@ -3481,9 +3873,17 @@ const passBotTurn = async (roomName: string, botUid: string) => {
   const botPlayerAfter = room.players.find(p => p.uid === botUid);
   console.log(`🔄 passBotTurn: Bot ${botPlayerAfter?.name} position after mapping: ${botPlayerAfter?.position}`);
   
+  // Clear the outgoing bot's card state before handing over the turn.
+  const outgoingBot = room.players.find(p => p.uid === botUid);
+  if (outgoingBot) outgoingBot.inCardDraw = false;
+
   // Set a cooldown for the next player to prevent immediate re-triggering
   turnCooldowns[roomName] = Date.now() + 3000; // 3 second cooldown
-  
+
+  // Reset the authoritative turn timestamp so the next human is not timed out
+  // immediately by stale time from the bot's turn.
+  room.lastTurnTimestamp = Date.now();
+
   io.to(roomName).emit("next-turn", {
     nextPlayerUid: room.players[nextIndex].uid,
     nextPlayerIndex: nextIndex,
@@ -3492,12 +3892,26 @@ const passBotTurn = async (roomName: string, botUid: string) => {
     serverTime: Date.now(),
   });
   
-  io.to(roomName).emit("update-rooms", rooms);
+  emitRoomUpdate(roomName);
   
   // Debug: Verify rooms data after emit
   const verifyBot = rooms[roomName]?.players.find(p => p.uid === botUid);
   console.log(`🔄 passBotTurn: Bot ${verifyBot?.name} position in rooms after emit: ${verifyBot?.position}`);
 };
+
+const botTurnService = createBotTurnService({
+  getRoom: (roomName) => rooms[roomName],
+  getCardDraw: () => cardDraw,
+  debtLedger,
+  beginBotProcessing: (roomName, botUid, cooldownMs) => {
+    processingBots.add(`${roomName}_${botUid}`);
+    turnCooldowns[roomName] = Date.now() + cooldownMs;
+  },
+  passBotTurn: (roomName, botUid) => passBotTurn(roomName, botUid),
+  onError: (error, context) => {
+    console.error(`❌ Bot turn error (${context}):`, error);
+  },
+});
 
 const playBotTurn = async (roomName: string, botUid: string) => {
   // Check cooldown at the very start
@@ -3509,28 +3923,53 @@ const playBotTurn = async (roomName: string, botUid: string) => {
   
   let room = rooms[roomName];
   if (!room || room.status !== "in-game") return;
+  const initialRoom = room;
+  const initialGameStartTime = room.gameStartTime;
+  const initialGeneration = cardDraw.getRoomGeneration(roomName);
   
   let player = room.players.find(p => p.uid === botUid);
   if (!player || player.surrendered || player.bankrupt || !player.isActive) return;
+  if (
+    debtLedger.hasDebt(roomName, botUid) ||
+    cardDraw.hasPendingDraw(roomName, botUid) ||
+    cardDraw.hasBlockingTurnState(roomName, botUid)
+  ) return;
 
   // Let bot think
   await new Promise(res => setTimeout(res, 1500));
   
   // Verify room/player states again after awaiting
-  if (!rooms[roomName] || rooms[roomName].status !== "in-game") return;
+  if (
+    !rooms[roomName] ||
+    rooms[roomName] !== initialRoom ||
+    rooms[roomName].status !== "in-game" ||
+    rooms[roomName].gameStartTime !== initialGameStartTime ||
+    cardDraw.getRoomGeneration(roomName) !== initialGeneration
+  ) return;
   const recheckedPlayer = rooms[roomName].players.find(p => p.uid === botUid);
-  if (!recheckedPlayer || !recheckedPlayer.isActive) return;
+  if (!recheckedPlayer || !recheckedPlayer.isActive || recheckedPlayer.bankrupt || recheckedPlayer.surrendered) return;
 
   // Let bot think
   await new Promise(res => setTimeout(res, 1500));
   
-  if (!rooms[roomName] || rooms[roomName].status !== "in-game") return;
+  if (
+    !rooms[roomName] ||
+    rooms[roomName] !== initialRoom ||
+    rooms[roomName].status !== "in-game" ||
+    rooms[roomName].gameStartTime !== initialGameStartTime ||
+    cardDraw.getRoomGeneration(roomName) !== initialGeneration
+  ) return;
   
   // CRITICAL: Re-fetch player reference to ensure it's not stale
   // (passBotTurn may have recreated player objects via .map())
   const freshPlayer = rooms[roomName].players.find(p => p.uid === botUid);
-  if (!freshPlayer) return;
+  if (!freshPlayer || !freshPlayer.isActive || freshPlayer.bankrupt || freshPlayer.surrendered) return;
   player = freshPlayer;
+  if (
+    debtLedger.hasDebt(roomName, botUid) ||
+    cardDraw.hasPendingDraw(roomName, botUid) ||
+    cardDraw.hasBlockingTurnState(roomName, botUid)
+  ) return;
   
   // Also refresh room reference to ensure it has latest player data
   room = rooms[roomName];
@@ -3576,57 +4015,29 @@ const playBotTurn = async (roomName: string, botUid: string) => {
   const communityPositions = [2, 17, 33];
   
   if (chancePositions.includes(player.position)) {
+    const cardStart = await botTurnService.startBotCardDraw({
+      roomName,
+      botUid,
+      deckType: "chance",
+      expectedRoom: initialRoom,
+      expectedGameStartTime: initialGameStartTime,
+      expectedGeneration: initialGeneration,
+      cooldownMs: 5000,
+    });
+    if (cardStart.status !== "started") return;
     isDrawingCard = true;
-    player.inCardDraw = true;
-    // Keep bot in processing state during card draw
-    const botKey = `${roomName}_${botUid}`;
-    processingBots.add(botKey);
-    // Set cooldown now to prevent interval from triggering again before turn passes
-    turnCooldowns[roomName] = Date.now() + 5000;
-    io.to(roomName).emit("before-draw", { type: "chance", uid: botUid });
-    setTimeout(() => {
-       if (!rooms[roomName]) return;
-       const cardId = drawCard(chanceDeck);
-       io.to(roomName).emit("draw-card", { type: "chance", uid: botUid, cardId });
-       setTimeout(() => {
-          if (!rooms[roomName]) return;
-          // Notify client that animation is starting BEFORE applying effect
-          io.to(roomName).emit("animation-start", { roomName, uid: botUid });
-          applyCardEffect(roomName, botUid, "chance", cardId);
-          const updatedPlayer = rooms[roomName].players.find(p => p.uid === botUid);
-          if (updatedPlayer && !updatedPlayer.inCardDraw) {
-            passBotTurn(roomName, botUid);
-            // Remove from processingBots after turn is passed
-            processingBots.delete(botKey);
-          }
-       }, 2000);
-    }, 1500);
   } else if (communityPositions.includes(player.position)) {
+    const cardStart = await botTurnService.startBotCardDraw({
+      roomName,
+      botUid,
+      deckType: "community",
+      expectedRoom: initialRoom,
+      expectedGameStartTime: initialGameStartTime,
+      expectedGeneration: initialGeneration,
+      cooldownMs: 6000,
+    });
+    if (cardStart.status !== "started") return;
     isDrawingCard = true;
-    player.inCardDraw = true;
-    // Keep bot in processing state during card draw
-    const botKey = `${roomName}_${botUid}`;
-    processingBots.add(botKey);
-    // Set cooldown now to prevent interval from triggering again before turn passes
-    turnCooldowns[roomName] = Date.now() + 6000;
-    io.to(roomName).emit("before-draw", { type: "community", uid: botUid });
-    setTimeout(() => {
-       if (!rooms[roomName]) return;
-       const cardId = drawCard(communityDeck);
-       io.to(roomName).emit("draw-card", { type: "community", uid: botUid, cardId });
-       setTimeout(() => {
-          if (!rooms[roomName]) return;
-          // Notify client that animation is starting BEFORE applying effect
-          io.to(roomName).emit("animation-start", { roomName, uid: botUid });
-          applyCardEffect(roomName, botUid, "community", cardId);
-          const updatedPlayer = rooms[roomName].players.find(p => p.uid === botUid);
-          if (updatedPlayer && !updatedPlayer.inCardDraw) {
-            passBotTurn(roomName, botUid);
-            // Remove from processingBots after turn is passed
-            processingBots.delete(botKey);
-          }
-       }, 2000);
-    }, 1500);
   }
 
   if (!isDrawingCard) {
@@ -3738,42 +4149,75 @@ const playBotTurn = async (roomName: string, botUid: string) => {
   }
 };
 
-setInterval(() => {
+/**
+ * Test-only escape hatch: real Socket.IO integration tests can import this
+ * module without listening on a port or starting background timers. Production
+ * startup remains completely unchanged unless this explicit flag is present.
+ */
+if ((globalThis as any).__MYANMOD_SERVER_TEST_EXPORTS__) {
+  (globalThis as any).__MYANMOD_SERVER_TEST_EXPORTS__.app = app;
+  (globalThis as any).__MYANMOD_SERVER_TEST_EXPORTS__.server = server;
+  (globalThis as any).__MYANMOD_SERVER_TEST_EXPORTS__.io = io;
+}
+
+if (__serverStartedGlobally) {
+  setInterval(() => {
   for (const roomName in rooms) {
     const room = rooms[roomName];
     if (room.status === "in-game") {
+      // Safety-net check for expired card-draw deadlines. Per-draw setTimeout
+      // timers are primary; this catches any delayed timer and is idempotent
+      // because the pending id/phase is validated before resolution.
+      cardDraw.checkExpired();
       const activePlayer = room.players.find(p => p.isActive);
       
       // 1. Handle Grace Period for ALL Disconnected Players (regardless of whose turn it is)
       const GRACE_PERIOD_MS = 60000; // 60 seconds
-      room.players.forEach(p => {
-        if (p.disconnected && p.disconnectedAt && !p.surrendered && !p.bankrupt) {
-          const timeSinceDisconnect = Date.now() - p.disconnectedAt;
-          if (timeSinceDisconnect > GRACE_PERIOD_MS) {
-            console.log(`⏰ Grace period expired for ${p.name} in ${roomName}. Auto-surrendering.`);
-            p.surrendered = true;
-            p.bankrupt = true;
-            p.money = 0;
-            if (p.isActive) p.isActive = false;
-            
-            returnAssetsToBank(roomName, p);
-            
-            io.to(roomName).emit("player-surrendered", {
-                uid: p.uid,
-                name: p.name,
-                message: `${p.name} was auto-surrendered after failing to reconnect within 60 seconds.`,
-            });
-            
-            const winCheck = checkWinCondition(roomName);
-            if (winCheck.hasWinner && winCheck.winner) {
-                endGame(roomName, winCheck.winner, "last-standing");
-            }
-          }
+      const autoSurrenderActiveUids: string[] = [];
+      const expiredDisconnected = room.players.filter(p =>
+        p.disconnected && p.disconnectedAt && !p.surrendered && !p.bankrupt &&
+        (Date.now() - p.disconnectedAt) > GRACE_PERIOD_MS
+      );
+      for (const p of expiredDisconnected) {
+        console.log(`⏰ Grace period expired for ${p.name} in ${roomName}. Auto-surrendering.`);
+        clearPendingDecisionForParticipant(roomName, room, p.uid, "auto-surrendered");
+        const state = cardTurnService.cancelPlayerCardState(roomName, p.uid, "auto-surrendered");
+        p.surrendered = true;
+        p.bankrupt = true;
+        p.money = 0;
+        p.inCardDraw = false;
+        p.isActive = false;
+        
+        returnAssetsToBank(roomName, p);
+        
+        io.to(roomName).emit("player-surrendered", {
+            uid: p.uid,
+            name: p.name,
+            message: `${p.name} was auto-surrendered after failing to reconnect within 60 seconds.`,
+        });
+        
+        const winCheck = checkWinCondition(roomName);
+        if (winCheck.hasWinner && winCheck.winner) {
+            endGame(roomName, winCheck.winner, "last-standing");
+        } else if (state.wasActive) {
+            autoSurrenderActiveUids.push(p.uid);
         }
-      });
+      }
+      if (room.status !== "in-game") continue;
+      for (const uid of autoSurrenderActiveUids) {
+        if (room.status !== "in-game") break;
+        const passed = cardTurnService.finalizePlayerTurnExit(roomName, uid, true, "auto-surrendered");
+        if (!passed) emitRoomUpdate(roomName);
+      }
 
       // 2. Turn Timeout/Auto-pass Logic
-      if (activePlayer && !activePlayer.isBot && !activePlayer.bankrupt && !activePlayer.surrendered) {
+      // Do not let the normal 30s turn timer steal a pending card draw; the
+      // card-draw coordinator owns that deadline and auto-resolves it. Also yield
+      // while a deferred auto-draw display lock or pending card-debt workflow owns
+      // the turn.
+      const pendingDecision = propertyDecisionService.getPending(room);
+      const pendingAuction = pendingDecision?.mode === "auction";
+      if (activePlayer && !activePlayer.isBot && !activePlayer.bankrupt && !activePlayer.surrendered && !pendingAuction && !cardDraw.hasPendingDraw(roomName) && !cardDraw.hasBlockingTurnState(roomName) && !debtLedger.hasDebt(roomName)) {
         const turnDuration = Date.now() - (room.lastTurnTimestamp || Date.now());
         
         // If player is disconnected, wait a shorter time (10s) before passing turn
@@ -3781,6 +4225,10 @@ setInterval(() => {
 
         if (turnDuration > timeoutLimit) {
             console.log(`⏱️ Turn timeout for ${activePlayer.name} ${activePlayer.disconnected ? '(disconnected)' : ''} in ${roomName}`);
+            clearPendingDecisionForParticipant(roomName, room, activePlayer.uid, "turn-timeout");
+            cardDraw.cancelTurnLocksForPlayer(roomName, activePlayer.uid, "turn-timeout");
+            debtLedger.cancelDebtForPlayer(roomName, activePlayer.uid, "turn-timeout");
+            activePlayer.inCardDraw = false;
             
             // Increment missed turns only if NOT disconnected (disconnected handled by grace period)
             if (!activePlayer.disconnected) {
@@ -3791,6 +4239,7 @@ setInterval(() => {
                 activePlayer.bankrupt = true;
                 activePlayer.surrendered = true;
                 activePlayer.money = 0;
+                activePlayer.inCardDraw = false;
                 activePlayer.isActive = false;
                 
                 returnAssetsToBank(roomName, activePlayer);
@@ -3808,31 +4257,15 @@ setInterval(() => {
               }
             }
             
-            // Pass turn to next player
-            const currentIndex = room.players.findIndex(p => p.uid === activePlayer.uid);
-            let nextIndex = (currentIndex + 1) % room.players.length;
-            let loops = 0;
-            while ((room.players[nextIndex]?.surrendered || room.players[nextIndex]?.bankrupt || room.players[nextIndex]?.disconnected) && loops < room.players.length) {
-                nextIndex = (nextIndex + 1) % room.players.length;
-                loops++;
+            // Never emit next-turn after endGame has marked the room finished.
+            if (room.status === "in-game") {
+              const passed = cardTurnService.finalizePlayerTurnExit(roomName, activePlayer.uid, true, "turn-timeout");
+              if (!passed) emitRoomUpdate(roomName);
             }
-            
-            room.players = room.players.map((p, i) => ({
-                ...p,
-                isActive: i === nextIndex
-            }));
-            
-            room.lastTurnTimestamp = Date.now();
-            io.to(roomName).emit("next-turn", {
-                nextPlayerUid: room.players[nextIndex].uid,
-                nextPlayerIndex: nextIndex,
-                lastTurnTimestamp: room.lastTurnTimestamp,
-                turnDuration: room.players[nextIndex].disconnected ? 10 : 30,
-                serverTime: Date.now(),
-            });
-            io.to(roomName).emit("update-rooms", rooms);
         }
       }
+
+      if (room.status !== "in-game") continue;
 
       if (activePlayer && activePlayer.isBot) {
         const botKey = `${roomName}_${activePlayer.uid}`;
@@ -3845,17 +4278,25 @@ setInterval(() => {
           }
           processingBots.add(botKey);
           playBotTurn(roomName, activePlayer.uid).catch(console.error).finally(() => {
-            processingBots.delete(botKey);
+            // If a card draw is still pending, the card coordinator owns cleanup
+            // and will release this key after the final card resolves. Otherwise
+            // always release it, including error/early-return paths.
+            if (!cardDraw.hasPendingDraw(roomName, activePlayer.uid)) {
+              processingBots.delete(botKey);
+            }
           });
         }
       }
     }
   }
 }, 1000);
+}
 
-server.listen(PORT, () => {
-  console.log(`✅ Socket.IO server running on port ${PORT}`);
-  console.log(`📊 Health check: http://localhost:${PORT}/health`);
-  console.log(`🌍 Environment: ${NODE_ENV}`);
-  console.log(`🌐 CORS origins: ${JSON.stringify(corsOrigins)}`);
-});
+if (__serverStartedGlobally) {
+  server.listen(PORT, () => {
+    console.log(`✅ Socket.IO server running on port ${PORT}`);
+    console.log(`📊 Health check: http://localhost:${PORT}/health`);
+    console.log(`🌍 Environment: ${NODE_ENV}`);
+    console.log(`🌐 CORS origins: ${JSON.stringify(corsOrigins)}`);
+  });
+}

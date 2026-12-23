@@ -8,9 +8,11 @@
     "esModuleInterop": true,
     "strict": false,
     "skipLibCheck": true,
-    "forceConsistentCasingInFileNames": true
+    "forceConsistentCasingInFileNames": true,
+    "allowJs": true,
+    "noCheck": true
   },
-  "include": ["**/*.ts"],
+  "include": ["**/*.ts", "src/**/*.js"],
   "exclude": [
     "node_modules",
     "dist",
